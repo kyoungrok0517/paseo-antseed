@@ -5,9 +5,17 @@ export interface StreamUsage {
   cachedInputTokens?: number;
 }
 
+export interface StreamToolCallDelta {
+  index: number;
+  id?: string;
+  name?: string;
+  argumentsDelta?: string;
+}
+
 export interface StreamChunkUpdate {
   contentDelta?: string;
   reasoningDelta?: string;
+  toolCallDeltas?: StreamToolCallDelta[];
   model?: string;
   finishReason?: string;
   usage?: StreamUsage;
@@ -32,6 +40,29 @@ function extractTextFromDeltaValue(value: unknown): string | undefined {
     return parts.length > 0 ? parts.join("") : undefined;
   }
   return undefined;
+}
+
+function parseToolCallDeltas(raw: unknown): StreamToolCallDelta[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const result: StreamToolCallDelta[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const index = typeof record.index === "number" ? record.index : i;
+    const id = typeof record.id === "string" && record.id.length > 0 ? record.id : undefined;
+    const fn =
+      record.function && typeof record.function === "object"
+        ? (record.function as Record<string, unknown>)
+        : null;
+    const name = fn && typeof fn.name === "string" && fn.name.length > 0 ? fn.name : undefined;
+    const argumentsDelta =
+      fn && typeof fn.arguments === "string" && fn.arguments.length > 0 ? fn.arguments : undefined;
+    if (id !== undefined || name !== undefined || argumentsDelta !== undefined) {
+      result.push({ index, id, name, argumentsDelta });
+    }
+  }
+  return result.length > 0 ? result : undefined;
 }
 
 function parseUsage(raw: unknown): StreamUsage | undefined {
@@ -116,6 +147,9 @@ export function parseOpenAiChunkPayload(rawJson: string): StreamChunkUpdate {
           extractTextFromDeltaValue(delta.reasoning) ??
           extractTextFromDeltaValue(delta.thinking);
         if (reasoning) update.reasoningDelta = reasoning;
+
+        const toolCallDeltas = parseToolCallDeltas(delta.tool_calls);
+        if (toolCallDeltas) update.toolCallDeltas = toolCallDeltas;
       }
     }
   }

@@ -8,9 +8,13 @@ import type { AntseedModelEntry, AntseedPeerOffer } from "./antseed-client";
 
 export const REASONING_THINKING_OPTIONS: readonly ProviderThinkingOption[] = [
   { id: "default", label: "Default", description: "Use the model's default reasoning behavior", isDefault: true },
-  { id: "low", label: "Low", description: "Faster responses with lighter reasoning" },
-  { id: "medium", label: "Medium", description: "Balanced reasoning depth and latency" },
-  { id: "high", label: "High", description: "Deeper reasoning for complex problems" },
+  { id: "none", label: "None", description: "Disable extended reasoning where supported" },
+  { id: "minimal", label: "Minimal", description: "Fastest responses with minimal reasoning" },
+  { id: "low", label: "Low", description: "Light reasoning for simpler tasks" },
+  { id: "medium", label: "Medium", description: "Balanced reasoning depth and speed" },
+  { id: "high", label: "High", description: "Deep reasoning for complex problems" },
+  { id: "xhigh", label: "Extra High", description: "Very deep reasoning for demanding tasks" },
+  { id: "max", label: "Max", description: "Maximum reasoning effort supported by the model" },
 ];
 
 export const TEMPERATURE_CHOICES = [
@@ -38,8 +42,26 @@ export interface BuiltCatalog {
   models: ProviderModel[];
   defaultModel?: string;
   summaries: Map<string, ModelSummary>;
+  aliasIndex: Map<string, ModelSummary>;
   totalTextModels: number;
   healthyTextModels: number;
+}
+
+export function normalizeModelLookupKey(id: string): string {
+  return id.trim().toLowerCase().replace(/[._]/g, "-");
+}
+
+export function findModelSummary(
+  catalog: Pick<BuiltCatalog, "summaries" | "aliasIndex"> | undefined,
+  modelId: string | undefined,
+): ModelSummary | undefined {
+  if (!catalog || !modelId) return undefined;
+  const direct = catalog.summaries.get(modelId);
+  if (direct) return direct;
+  const lower = modelId.trim().toLowerCase();
+  const byExactLower = catalog.aliasIndex.get(lower);
+  if (byExactLower) return byExactLower;
+  return catalog.aliasIndex.get(normalizeModelLookupKey(modelId));
 }
 
 export function isChatCapableModel(entry: AntseedModelEntry): boolean {
@@ -167,6 +189,32 @@ function humanizeModelId(id: string): string {
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
+export function indexModelSummary(
+  aliasIndex: Map<string, ModelSummary>,
+  summary: ModelSummary,
+): void {
+  const keys = new Set<string>([
+    summary.entry.id.trim().toLowerCase(),
+    normalizeModelLookupKey(summary.entry.id),
+  ]);
+  for (const alias of summary.entry.aliases ?? []) {
+    if (typeof alias !== "string" || !alias.trim()) continue;
+    keys.add(alias.trim().toLowerCase());
+    keys.add(normalizeModelLookupKey(alias));
+  }
+  for (const peer of summary.allPeers) {
+    if (peer.serviceId?.trim()) {
+      keys.add(peer.serviceId.trim().toLowerCase());
+      keys.add(normalizeModelLookupKey(peer.serviceId));
+    }
+  }
+  for (const key of keys) {
+    if (!aliasIndex.has(key)) {
+      aliasIndex.set(key, summary);
+    }
+  }
+}
+
 export function buildCatalog(
   entries: readonly AntseedModelEntry[],
   settings: AntseedSettings,
@@ -177,7 +225,6 @@ export function buildCatalog(
     (summary) => summary.allPeers.length === 0 || summary.healthyPeers.length > 0,
   );
 
-  // If filtering hides every model (e.g. probes haven't settled), show all chat models rather than empty.
   const activeSummaries =
     settings.onlyHealthyModels && healthySummaries.length > 0 ? healthySummaries : allSummaries;
 
@@ -193,7 +240,6 @@ export function buildCatalog(
       if (aPrice !== bPrice) return aPrice - bPrice;
       return b.healthyPeers.length - a.healthyPeers.length;
     }
-    // Default: sort by healthy peer count desc, reputation desc, id asc
     const peerDiff = b.healthyPeers.length - a.healthyPeers.length;
     if (peerDiff !== 0) return peerDiff;
     const repDiff = b.bestReputation - a.bestReputation;
@@ -201,15 +247,27 @@ export function buildCatalog(
     return a.entry.id.localeCompare(b.entry.id);
   });
 
+  const summaries = new Map<string, ModelSummary>();
+  const aliasIndex = new Map<string, ModelSummary>();
+
+  for (const summary of sorted) {
+    summaries.set(summary.entry.id, summary);
+    indexModelSummary(aliasIndex, summary);
+  }
+  // Also index unhealthy summaries as lookup fallback if a session already chose one.
+  for (const summary of allSummaries) {
+    if (!summaries.has(summary.entry.id)) {
+      indexModelSummary(aliasIndex, summary);
+    }
+  }
+
   const preferredDefault = settings.defaultModel.trim();
   const matchedPreferred = preferredDefault
-    ? sorted.find((s) => s.entry.id === preferredDefault)?.entry.id
+    ? findModelSummary({ summaries, aliasIndex }, preferredDefault)?.entry.id
     : undefined;
   const defaultModel = matchedPreferred ?? sorted[0]?.entry.id;
 
-  const summaries = new Map<string, ModelSummary>();
   const models: ProviderModel[] = sorted.map((summary) => {
-    summaries.set(summary.entry.id, summary);
     const aliases =
       Array.isArray(summary.entry.aliases) && summary.entry.aliases.length > 0
         ? summary.entry.aliases.filter((alias) => alias !== summary.entry.id)
@@ -235,6 +293,7 @@ export function buildCatalog(
     models,
     defaultModel,
     summaries,
+    aliasIndex,
     totalTextModels: allSummaries.length,
     healthyTextModels: healthySummaries.length,
   };
@@ -251,12 +310,12 @@ export function buildSessionControls(summary: ModelSummary | undefined): Provide
     {
       value: "auto",
       label: "Auto (Best peer)",
-      description: "Let Antseed router choose the best healthy seller",
+      description: "Let Antseed router choose the best healthy provider",
     },
   ];
 
   const seenPeers = new Set<string>();
-  for (const peer of peers.slice(0, 15)) {
+  for (const peer of peers.slice(0, 20)) {
     if (seenPeers.has(peer.peerId)) continue;
     seenPeers.add(peer.peerId);
     const shortId = peer.peerId.slice(0, 8);
@@ -281,8 +340,8 @@ export function buildSessionControls(summary: ModelSummary | undefined): Provide
     {
       type: "select",
       key: "peer",
-      label: "Peer",
-      description: "Route through Antseed automatically or pin a specific seller peer",
+      label: "Provider / Peer",
+      description: "Route through Antseed automatically or pin a specific seller provider",
       icon: "Network",
       defaultValue: "auto",
       choices: peerChoices,

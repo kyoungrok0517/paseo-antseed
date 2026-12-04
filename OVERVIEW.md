@@ -14,9 +14,9 @@ The plugin registers an Antseed direct provider with the Paseo daemon. It reads 
 ## Capabilities and limits
 
 - Live discovery of chat-capable text models from Antseed, including per-model pricing, peer counts, reasoning support, and context window sizes.
-- Streaming assistant responses, reasoning blocks, image attachments, mid-session model switching, optional peer pinning (`x-antseed-pin-peer`), and temperature selection.
+- Streaming assistant responses, reasoning blocks with full reasoning effort levels (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), image attachments, mid-session model switching, seller peer/provider pinning (`x-antseed-pin-peer`), and temperature selection.
+- Workspace agent modes (`Always Ask`, `Plan Mode`, `Accept File Edits`, `Full Access`, and `Chat Only`) with file reading, searching, editing, writing, and shell command tools gated by Paseo permission prompts.
 - Session commands (`/clear` and `/peers`), conversation persistence with history replay, conversation rewind, and turn/session token and cost metrics.
-- Phase 1 supports conversational chat only; workspace file editing and shell tool execution are not enabled in this release.
 
 ## Data access
 

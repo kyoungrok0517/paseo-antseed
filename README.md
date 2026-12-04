@@ -8,7 +8,8 @@ Reusable [Paseo](https://paseo.sh) provider plugin that integrates [Antseed](htt
 - **Live Model Catalog**: Discovers chat-capable models from `/v1/models` with pricing, active peer counts, reasoning support, vision support, and context windows.
 - **Streaming Chat & Reasoning**: Streams OpenAI-compatible SSE replies (`delta.content` and `delta.reasoning_content` / `delta.reasoning`) with cancellation (`session.interrupt`).
 - **Multimodal & Attachments**: Supports text prompts, image attachments (vision models), text/file attachments, code reviews, and PR/issue context.
-- **Composer Controls**: Switch models mid-chat, adjust reasoning effort (`thinkingOptions`), pin a specific Antseed seller peer (`x-antseed-pin-peer`), or adjust temperature.
+- **Composer Controls & Effort**: Switch models mid-chat, choose full reasoning effort levels (`Default`, `None`, `Minimal`, `Low`, `Medium`, `High`, `Extra High`, `Max`), pin a specific Antseed seller provider/peer (`x-antseed-pin-peer`), or adjust temperature.
+- **Agent & Chat Modes**: Choose between `Always Ask`, `Plan Mode` (read-only), `Accept File Edits`, `Full Access`, or `Chat Only` (no workspace tools), with native Paseo tool cards and permission prompts.
 - **Session Persistence & Rewind**: Persists conversations on the daemon host (`~/.paseo/plugin-data/paseo-antseed/sessions`) with full replay, archive/unarchive, and conversation rewind.
 - **Session Commands & Metrics**: Built-in `/clear` and `/peers` commands plus per-turn and cumulative token, latency, peer, and estimated cost metrics.
 - **Zero Runtime Dependencies**: Uses Node built-in `fetch` and host-provided Paseo SDK modules — no build step required on install.

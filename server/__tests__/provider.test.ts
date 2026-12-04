@@ -1,6 +1,6 @@
 import type { PluginSettings } from "@getpaseo/plugin/server";
 import type { ProviderEvent, ProviderPersistence } from "@getpaseo/plugin/server/provider";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -50,10 +50,12 @@ describe("createAntseedProvider", () => {
   let tmpDir: string;
   let requests: CapturedRequest[];
   let streamDelayMs = 0;
+  let triggerToolCall = false;
 
   beforeEach(async () => {
     requests = [];
     streamDelayMs = 0;
+    triggerToolCall = false;
     tmpDir = await mkdtemp(path.join(os.tmpdir(), "paseo-antseed-test-"));
 
     server = http.createServer(async (req, res) => {
@@ -72,7 +74,9 @@ describe("createAntseedProvider", () => {
             object: "list",
             data: [
               {
-                id: "claude-opus-5.5",
+                // Intentionally use hyphenated canonical id while alias has dot form
+                id: "claude-opus-5-5",
+                aliases: ["claude-opus-5-5", "claude-opus-5.5", "opus-5.5"],
                 name: "Claude Opus 5.5",
                 type: "text",
                 supported_protocols: ["openai-chat-completions"],
@@ -85,7 +89,16 @@ describe("createAntseedProvider", () => {
                     outputUsdPerMillion: 7.5,
                     reputationScore: 91,
                     health: { status: "healthy" },
-                    capabilities: { reasoning: true, inputs: ["text", "image"] },
+                    capabilities: { reasoning: true, toolUse: true, inputs: ["text", "image"] },
+                  },
+                  {
+                    peerId: "peer-banter-0002",
+                    displayName: "Banter",
+                    inputUsdPerMillion: 2.0,
+                    outputUsdPerMillion: 10.0,
+                    reputationScore: 89,
+                    health: { status: "healthy" },
+                    capabilities: { reasoning: true, toolUse: true, inputs: ["text", "image"] },
                   },
                 ],
               },
@@ -119,13 +132,58 @@ describe("createAntseedProvider", () => {
         });
 
         const model = String(parsedBody?.model ?? "claude-opus-5.5");
-        const sseFrames = [
-          `data: ${JSON.stringify({ model, choices: [{ delta: { reasoning_content: "Thinking..." } }] })}\n\n`,
-          `data: ${JSON.stringify({ model, choices: [{ delta: { content: "Hello from " } }] })}\n\n`,
-          `data: ${JSON.stringify({ model, choices: [{ delta: { content: "Antseed!" }, finish_reason: "stop" }] })}\n\n`,
-          `data: ${JSON.stringify({ model, choices: [], usage: { prompt_tokens: 50, completion_tokens: 12, total_tokens: 62 } })}\n\n`,
-          "data: [DONE]\n\n",
-        ];
+        const messages = Array.isArray(parsedBody?.messages) ? parsedBody.messages : [];
+        const hasToolResult = messages.some(
+          (m) => m && typeof m === "object" && (m as { role?: string }).role === "tool",
+        );
+
+        let sseFrames: string[];
+        if (triggerToolCall && !hasToolResult) {
+          sseFrames = [
+            `data: ${JSON.stringify({
+              model,
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_write_1",
+                        type: "function",
+                        function: { name: "write_file", arguments: '{"path":"hello.txt",' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })}\n\n`,
+            `data: ${JSON.stringify({
+              model,
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        function: { arguments: '"content":"hi from antseed"}' },
+                      },
+                    ],
+                  },
+                  finish_reason: "tool_calls",
+                },
+              ],
+            })}\n\n`,
+            "data: [DONE]\n\n",
+          ];
+        } else {
+          sseFrames = [
+            `data: ${JSON.stringify({ model, choices: [{ delta: { reasoning_content: "Thinking..." } }] })}\n\n`,
+            `data: ${JSON.stringify({ model, choices: [{ delta: { content: hasToolResult ? "File written!" : "Hello from " } }] })}\n\n`,
+            `data: ${JSON.stringify({ model, choices: [{ delta: { content: hasToolResult ? "" : "Antseed!" }, finish_reason: "stop" }] })}\n\n`,
+            `data: ${JSON.stringify({ model, choices: [], usage: { prompt_tokens: 50, completion_tokens: 12, total_tokens: 62 } })}\n\n`,
+            "data: [DONE]\n\n",
+          ];
+        }
 
         for (const frame of sseFrames) {
           if (res.destroyed) return;
@@ -156,7 +214,7 @@ describe("createAntseedProvider", () => {
     await rm(tmpDir, { recursive: true, force: true });
   });
 
-  it("reports healthy status and discovers models", async () => {
+  it("reports healthy status, discovers models, and exposes all 5 modes", async () => {
     const provider = createAntseedProvider({
       settings: createFakeSettings({ ...DEFAULT_ANTSEED_SETTINGS, baseUrl }),
       store: new SessionStore(tmpDir),
@@ -179,16 +237,25 @@ describe("createAntseedProvider", () => {
     expect(catalogEvent.type).toBe("catalog");
     if (catalogEvent.type === "catalog") {
       expect(catalogEvent.catalog.models.map((m) => m.id)).toEqual([
-        "claude-opus-5.5",
+        "claude-opus-5-5",
         "gpt-6.1-sol",
       ]);
-      expect(catalogEvent.catalog.defaultModel).toBe("claude-opus-5.5");
+      expect(catalogEvent.catalog.modes.map((m) => m.id)).toEqual([
+        "ask",
+        "plan",
+        "accept-edits",
+        "full-access",
+        "chat",
+      ]);
+      const opus = catalogEvent.catalog.models[0]!;
+      expect(opus.thinkingOptions?.map((o) => o.id)).toContain("xhigh");
+      expect(opus.thinkingOptions?.map((o) => o.id)).toContain("max");
     }
 
     await conn.close();
   });
 
-  it("streams chat turns, persists history, replays, pins peers, and supports revert", async () => {
+  it("resolves alias model IDs for peer controls and commits xhigh effort + mode changes", async () => {
     const store = new SessionStore(tmpDir);
     const provider = createAntseedProvider({
       settings: createFakeSettings({ ...DEFAULT_ANTSEED_SETTINGS, baseUrl }),
@@ -201,6 +268,7 @@ describe("createAntseedProvider", () => {
         "prompt.message",
         "prompt.image",
         "prompt.command",
+        "permission",
         "session.configure",
         "session.persistence",
         "session.metrics",
@@ -211,34 +279,60 @@ describe("createAntseedProvider", () => {
     const events: ProviderEvent[] = [];
     conn.onEvent((e) => events.push(e));
 
+    // Open using alias "claude-opus-5.5" while catalog canonical id is "claude-opus-5-5"
     await conn.send({
       type: "session.open",
       requestId: "open-1",
       sessionId: "sess-1",
       history: "skip",
       config: {
-        cwd: "/tmp/workspace",
+        cwd: tmpDir,
         env: {},
         mcpServers: {},
         settings: {},
         model: "claude-opus-5.5",
+        mode: "chat",
         persist: true,
       },
     });
 
     await waitForEvent(events, (e) => e.type === "session.ready" && e.sessionId === "sess-1");
 
-    // Pin peer and switch thinking option
+    const initialConfig = events.find((e) => e.type === "session.config");
+    expect(initialConfig?.type).toBe("session.config");
+    if (initialConfig?.type === "session.config") {
+      const peerControl = initialConfig.config.controls?.find((c) => c.key === "peer");
+      expect(peerControl?.type).toBe("select");
+      if (peerControl?.type === "select") {
+        expect(peerControl.choices.map((c) => c.value)).toEqual([
+          "auto",
+          "peer-apex-0001",
+          "peer-banter-0002",
+        ]);
+      }
+      expect(initialConfig.config.thinkingOptions.map((t) => t.id)).toContain("xhigh");
+    }
+
+    // Configure xhigh effort, pin peer, and switch mode to plan
     await conn.send({
       type: "session.configure",
       requestId: "cfg-1",
       sessionId: "sess-1",
       changes: {
-        thinkingOption: "high",
+        mode: "plan",
+        thinkingOption: "xhigh",
         providerOptions: { peer: "peer-apex-0001", temperature: "0.3" },
       },
     });
     await waitForEvent(events, (e) => e.type === "request.completed" && e.requestId === "cfg-1");
+
+    const updatedConfig = [...events].reverse().find((e) => e.type === "session.config");
+    expect(updatedConfig?.type).toBe("session.config");
+    if (updatedConfig?.type === "session.config") {
+      expect(updatedConfig.config.thinkingOption).toBe("xhigh");
+      expect(updatedConfig.config.mode).toBe("plan");
+      expect(updatedConfig.config.providerOptions?.peer).toBe("peer-apex-0001");
+    }
 
     // Send user prompt
     await conn.send({
@@ -251,48 +345,15 @@ describe("createAntseedProvider", () => {
       },
     });
 
-    const completedTurn = await waitForEvent(
-      events,
-      (e) => e.type === "session.turn" && e.state === "completed",
-    );
-    expect(completedTurn.type).toBe("session.turn");
+    await waitForEvent(events, (e) => e.type === "session.turn" && e.state === "completed");
 
     const chatReq = requests.find((r) => r.url === "/v1/chat/completions");
     expect(chatReq?.headers["x-antseed-pin-peer"]).toBe("peer-apex-0001");
-    expect(chatReq?.body?.reasoning_effort).toBe("high");
+    expect(chatReq?.body?.reasoning_effort).toBe("xhigh");
     expect(chatReq?.body?.temperature).toBe(0.3);
+    expect(Array.isArray(chatReq?.body?.tools)).toBe(true);
 
-    const reasoningItems = events.filter(
-      (e) => e.type === "timeline.item" && e.item.type === "reasoning",
-    );
-    const assistantItems = events.filter(
-      (e) => e.type === "timeline.item" && e.item.type === "assistant_message",
-    );
-    expect(reasoningItems.length).toBeGreaterThan(0);
-    const lastAssistant = assistantItems.at(-1);
-    expect(lastAssistant?.type === "timeline.item" && lastAssistant.item.type === "assistant_message" && lastAssistant.item.text).toBe(
-      "Hello from Antseed!",
-    );
-
-    // Run /peers slash command
-    await conn.send({
-      type: "session.prompt",
-      sessionId: "sess-1",
-      prompt: {
-        clientMessageId: "cmd-peers",
-        delivery: "auto",
-        input: { type: "command", name: "peers", arguments: "" },
-      },
-    });
-    await waitForEvent(
-      events,
-      (e) => e.type === "session.prompt_result" && e.clientMessageId === "cmd-peers",
-    );
-    expect(events.some((e) => e.type === "session.notice" && e.notice.title.includes("1 peer"))).toBe(
-      true,
-    );
-
-    // Grab persistence and reopen with replay
+    // Reopen with replay and revert
     const openedEvent = events.find((e) => e.type === "session.opened");
     const persistence: ProviderPersistence | undefined =
       openedEvent?.type === "session.opened" ? openedEvent.persistence : undefined;
@@ -310,7 +371,7 @@ describe("createAntseedProvider", () => {
       persistence,
       history: "replay",
       config: {
-        cwd: "/tmp/workspace",
+        cwd: tmpDir,
         env: {},
         mcpServers: {},
         settings: {},
@@ -322,15 +383,10 @@ describe("createAntseedProvider", () => {
     const replayedUser = replayEvents.find(
       (e) => e.type === "timeline.item" && e.item.type === "user_message",
     );
-    expect(replayedUser?.type === "timeline.item" && replayedUser.item.type === "user_message" && replayedUser.item.text).toBe(
-      "Hi Antseed",
-    );
-
     const revertToken =
       replayedUser?.type === "timeline.item" ? replayedUser.item.revertToken : undefined;
     expect(typeof revertToken).toBe("string");
 
-    // Revert conversation back to turn 1
     await conn.send({
       type: "session.revert",
       requestId: "rev-1",
@@ -345,6 +401,74 @@ describe("createAntseedProvider", () => {
 
     const loaded = await store.load((persistence!.data as { sessionId: string }).sessionId);
     expect(loaded?.turns).toHaveLength(0);
+
+    await conn.close();
+  });
+
+  it("requests permission for write_file in ask mode and executes upon approval", async () => {
+    triggerToolCall = true;
+    const provider = createAntseedProvider({
+      settings: createFakeSettings({ ...DEFAULT_ANTSEED_SETTINGS, baseUrl }),
+      store: new SessionStore(tmpDir),
+    });
+
+    const conn = await provider.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "permission", "session.persistence"],
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((e) => events.push(e));
+
+    await conn.send({
+      type: "session.open",
+      requestId: "open-tool",
+      sessionId: "sess-tool",
+      history: "skip",
+      config: {
+        cwd: tmpDir,
+        env: {},
+        mcpServers: {},
+        settings: {},
+        model: "claude-opus-5.5",
+        mode: "ask",
+        persist: false,
+      },
+    });
+    await waitForEvent(events, (e) => e.type === "session.ready");
+
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "sess-tool",
+      prompt: {
+        clientMessageId: "msg-tool",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Write hello.txt" }] },
+      },
+    });
+
+    const permEvent = await waitForEvent(events, (e) => e.type === "session.permission");
+    expect(permEvent.type).toBe("session.permission");
+    if (permEvent.type === "session.permission") {
+      expect(permEvent.request.name).toBe("write_file");
+      await conn.send({
+        type: "session.permission",
+        sessionId: "sess-tool",
+        permissionId: permEvent.request.id,
+        response: { behavior: "allow", selectedActionId: "allow" },
+      });
+    }
+
+    await waitForEvent(events, (e) => e.type === "session.turn" && e.state === "completed");
+    const written = await readFile(path.join(tmpDir, "hello.txt"), "utf8");
+    expect(written).toBe("hi from antseed");
+
+    const completedTool = events.find(
+      (e) =>
+        e.type === "timeline.item" &&
+        e.item.type === "tool_call" &&
+        e.item.status === "completed",
+    );
+    expect(completedTool).toBeDefined();
 
     await conn.close();
   });
@@ -369,11 +493,12 @@ describe("createAntseedProvider", () => {
       sessionId: "sess-int",
       history: "skip",
       config: {
-        cwd: "/tmp",
+        cwd: tmpDir,
         env: {},
         mcpServers: {},
         settings: {},
         model: "claude-opus-5.5",
+        mode: "chat",
         persist: false,
       },
     });

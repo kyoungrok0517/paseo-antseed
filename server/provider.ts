@@ -10,7 +10,7 @@ import {
   type ProviderEvent,
   type ProviderInput,
   type ProviderMetric,
-  type ProviderMode,
+  type ProviderPermissionResponse,
   type ProviderPersistence,
   type ProviderRegistration,
   type ProviderSessionConfig,
@@ -24,6 +24,7 @@ import {
   type antseedSettingsSchema,
 } from "../shared/settings";
 import {
+  fetchAntseedModelById,
   fetchAntseedModels,
   resolveConnectionConfig,
   streamChatCompletion,
@@ -35,8 +36,11 @@ import {
   buildCatalog,
   buildSessionControls,
   estimateTurnCostUsd,
+  findModelSummary,
   formatUsdPerMillion,
+  indexModelSummary,
   REASONING_THINKING_OPTIONS,
+  summarizeModel,
   TEMPERATURE_CHOICES,
   type BuiltCatalog,
   type ModelSummary,
@@ -46,11 +50,24 @@ import {
   type PersistedSession,
   type PersistedTurn,
 } from "./session-store";
+import {
+  ANTSEED_MODES,
+  buildRunningToolDetail,
+  executeWorkspaceTool,
+  isAntseedModeId,
+  isToolAllowedInMode,
+  modeSystemInstruction,
+  parseToolArguments,
+  requiresPermission,
+  toolsForMode,
+  type AntseedModeId,
+} from "./tools";
 
 const SUPPORTED_CAPABILITIES = [
   "prompt.message",
   "prompt.image",
   "prompt.command",
+  "permission",
   "session.archive",
   "session.configure",
   "session.list",
@@ -61,15 +78,8 @@ const SUPPORTED_CAPABILITIES = [
   "request.cancel",
 ] as const;
 
-const MODES: readonly ProviderMode[] = [
-  {
-    id: "chat",
-    label: "Chat",
-    description: "Direct conversational chat through Antseed P2P inference models",
-    icon: "MessageSquare",
-    colorTier: "safe",
-  },
-];
+const DEFAULT_MODE: AntseedModeId = "ask";
+const MAX_TOOL_STEPS_PER_TURN = 25;
 
 const SESSION_COMMANDS: readonly ProviderCommand[] = [
   {
@@ -79,7 +89,7 @@ const SESSION_COMMANDS: readonly ProviderCommand[] = [
   },
   {
     name: "peers",
-    description: "Show active Antseed seller peers and pricing for the current model",
+    description: "Show active Antseed seller providers/peers and pricing for the current model",
     kind: "command",
   },
 ];
@@ -93,6 +103,7 @@ interface ActiveSession {
   persisted: PersistedSession;
   persistence: ProviderPersistence;
   activeTurn: { turnId: string; controller: AbortController } | null;
+  pendingPermissions: Map<string, (response: ProviderPermissionResponse) => void>;
 }
 
 interface ProviderDeps {
@@ -213,15 +224,69 @@ function createConnection(
     return built;
   }
 
-  function buildConfigState(session: ActiveSession, catalog: BuiltCatalog): ProviderConfigState {
+  async function resolveSummaryWithFallback(
+    catalog: BuiltCatalog,
+    env: Readonly<Record<string, string>> | undefined,
+    modelId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<ModelSummary | undefined> {
+    if (!modelId) return undefined;
+    const hit = findModelSummary(catalog, modelId);
+    if (hit) return hit;
+
+    // Antseed can resolve model aliases directly via /v1/models/<id>.
+    try {
+      const currentSettings = await deps.getSettings();
+      const conn = resolveConnectionConfig(currentSettings, env ?? launchEnv);
+      const entry = await fetchAntseedModelById(conn, modelId, signal);
+      if (!entry) return undefined;
+      const summary = summarizeModel(entry);
+      catalog.summaries.set(entry.id, summary);
+      catalog.summaries.set(modelId, summary);
+      indexModelSummary(catalog.aliasIndex, summary);
+      return summary;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function effectiveMode(session: ActiveSession): AntseedModeId {
+    return session.persisted.mode && isAntseedModeId(session.persisted.mode)
+      ? session.persisted.mode
+      : DEFAULT_MODE;
+  }
+
+  function buildConfigState(
+    session: ActiveSession,
+    catalog: BuiltCatalog,
+    resolvedSummary?: ModelSummary,
+  ): ProviderConfigState {
     const modelId = session.persisted.model ?? catalog.defaultModel;
-    const summary = modelId ? catalog.summaries.get(modelId) : undefined;
+    const summary = resolvedSummary ?? findModelSummary(catalog, modelId);
+
+    const hasExactInCatalog = Boolean(modelId && catalog.models.some((m) => m.id === modelId));
     const models =
-      modelId && !catalog.models.some((m) => m.id === modelId)
-        ? [{ id: modelId, label: modelId }, ...catalog.models]
+      modelId && !hasExactInCatalog
+        ? [
+            {
+              id: modelId,
+              label: summary?.entry.name?.trim() || modelId,
+              ...(summary?.contextWindow ? { contextWindowMaxTokens: summary.contextWindow } : {}),
+              ...(summary?.supportsReasoning !== false
+                ? {
+                    thinkingOptions: [...REASONING_THINKING_OPTIONS],
+                    defaultThinkingOptionId: "default",
+                  }
+                : {}),
+            },
+            ...catalog.models,
+          ]
         : catalog.models;
 
-    const thinkingOptions = summary?.supportsReasoning ? [...REASONING_THINKING_OPTIONS] : [];
+    const showThinking =
+      summary?.supportsReasoning !== false ||
+      Boolean(session.persisted.thinkingOption && session.persisted.thinkingOption !== "default");
+    const thinkingOptions = showThinking ? [...REASONING_THINKING_OPTIONS] : [];
     const controls = buildSessionControls(summary);
 
     const providerOptions: Record<string, string> = {
@@ -231,12 +296,12 @@ function createConnection(
 
     return {
       ...(modelId ? { model: modelId } : {}),
-      mode: "chat",
+      mode: effectiveMode(session),
       ...(thinkingOptions.length > 0
         ? { thinkingOption: session.persisted.thinkingOption ?? "default" }
         : {}),
       models,
-      modes: [...MODES],
+      modes: [...ANTSEED_MODES],
       thinkingOptions,
       controls,
       providerOptions,
@@ -277,6 +342,83 @@ function createConnection(
     emit({ type: "session.metrics", sessionId: session.sessionId, metrics });
   }
 
+  function resolveAllPendingPermissions(session: ActiveSession, reason: string): void {
+    for (const [permissionId, resolve] of session.pendingPermissions.entries()) {
+      session.pendingPermissions.delete(permissionId);
+      emit({ type: "session.permission_resolved", sessionId: session.sessionId, permissionId });
+      resolve({ behavior: "deny", message: reason, interrupt: true });
+    }
+  }
+
+  async function requestToolPermission(
+    session: ActiveSession,
+    toolName: string,
+    args: Record<string, unknown>,
+    detail: ReturnType<typeof buildRunningToolDetail>,
+    signal: AbortSignal,
+  ): Promise<ProviderPermissionResponse> {
+    if (!capabilities.includes("permission")) {
+      return {
+        behavior: "deny",
+        message: "This Paseo host does not support interactive permission prompts for this provider.",
+      };
+    }
+
+    const permissionId = `perm_${randomUUID()}`;
+    const title =
+      toolName === "run_command"
+        ? `Run shell command`
+        : toolName === "write_file"
+          ? `Write file`
+          : toolName === "edit_file"
+            ? `Edit file`
+            : `Run ${toolName}`;
+    const description =
+      toolName === "run_command" && typeof args.command === "string"
+        ? args.command
+        : typeof args.path === "string"
+          ? args.path
+          : undefined;
+
+    return await new Promise<ProviderPermissionResponse>((resolve) => {
+      const onAbort = () => {
+        if (session.pendingPermissions.delete(permissionId)) {
+          emit({ type: "session.permission_resolved", sessionId: session.sessionId, permissionId });
+          resolve({ behavior: "deny", message: "Canceled", interrupt: true });
+        }
+      };
+
+      session.pendingPermissions.set(permissionId, (response) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(response);
+      });
+
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      emit({
+        type: "session.permission",
+        sessionId: session.sessionId,
+        request: {
+          id: permissionId,
+          name: toolName,
+          kind: "tool",
+          title,
+          ...(description ? { description } : {}),
+          input: args as Record<string, never>,
+          detail,
+          actions: [
+            { id: "allow", label: "Allow", behavior: "allow", variant: "primary" },
+            { id: "deny", label: "Deny", behavior: "deny", variant: "secondary" },
+          ],
+        },
+      });
+    });
+  }
+
   async function handleCatalog(input: Extract<ProviderInput, { type: "catalog" }>): Promise<void> {
     const controller = new AbortController();
     pendingRequests.set(input.requestId, controller);
@@ -288,10 +430,10 @@ function createConnection(
         requestId: input.requestId,
         catalog: {
           models: built.models,
-          modes: [...MODES],
+          modes: [...ANTSEED_MODES],
           thinkingOptions: [],
           ...(built.defaultModel ? { defaultModel: built.defaultModel } : {}),
-          defaultMode: "chat",
+          defaultMode: DEFAULT_MODE,
         },
       });
     } catch (error) {
@@ -343,6 +485,7 @@ function createConnection(
           models: input.config.model ? [{ id: input.config.model, label: input.config.model }] : [],
           defaultModel: input.config.model,
           summaries: new Map(),
+          aliasIndex: new Map(),
           totalTextModels: 0,
           healthyTextModels: 0,
         };
@@ -358,6 +501,8 @@ function createConnection(
         typeof rawOptions.temperature === "string" && isValidTemperatureOption(rawOptions.temperature)
           ? rawOptions.temperature
           : undefined;
+      const requestedMode =
+        input.config.mode && isAntseedModeId(input.config.mode) ? input.config.mode : undefined;
 
       const persisted: PersistedSession = existing ?? {
         version: 1,
@@ -365,6 +510,7 @@ function createConnection(
         cwd: input.config.cwd,
         title: input.config.title,
         model: input.config.model ?? catalog.defaultModel,
+        mode: requestedMode ?? DEFAULT_MODE,
         thinkingOption: input.config.thinkingOption ?? "default",
         peer: peerOption ?? "auto",
         temperature: tempOption ?? "default",
@@ -374,14 +520,17 @@ function createConnection(
         turns: [],
       };
 
-      // Apply explicit overrides supplied on open.
       if (input.config.model) persisted.model = input.config.model;
       if (!persisted.model && catalog.defaultModel) persisted.model = catalog.defaultModel;
+      if (requestedMode) persisted.mode = requestedMode;
+      if (!persisted.mode || !isAntseedModeId(persisted.mode)) persisted.mode = DEFAULT_MODE;
       if (input.config.thinkingOption) persisted.thinkingOption = input.config.thinkingOption;
       if (peerOption) persisted.peer = peerOption;
       if (tempOption) persisted.temperature = tempOption;
       if (input.config.title && !persisted.title) persisted.title = input.config.title;
       persisted.cwd = input.config.cwd || persisted.cwd;
+
+      const summary = await resolveSummaryWithFallback(catalog, mergedEnv, persisted.model);
 
       if (input.config.persist) {
         await deps.store.save(persisted);
@@ -394,6 +543,7 @@ function createConnection(
         persisted,
         persistence,
         activeTurn: null,
+        pendingPermissions: new Map(),
       };
       sessions.set(input.sessionId, session);
 
@@ -411,7 +561,7 @@ function createConnection(
       emit({
         type: "session.config",
         sessionId: input.sessionId,
-        config: buildConfigState(session, catalog),
+        config: buildConfigState(session, catalog, summary),
       });
 
       emit({
@@ -518,7 +668,7 @@ function createConnection(
       try {
         const catalog = await loadCatalog(mergedEnv, true);
         const modelId = session.persisted.model ?? catalog.defaultModel;
-        summary = modelId ? catalog.summaries.get(modelId) : undefined;
+        summary = await resolveSummaryWithFallback(catalog, mergedEnv, modelId);
       } catch {
         // handled below
       }
@@ -537,7 +687,7 @@ function createConnection(
         });
       } else {
         const peers = summary.healthyPeers.length > 0 ? summary.healthyPeers : summary.allPeers;
-        const lines = peers.slice(0, 8).map((peer) => {
+        const lines = peers.slice(0, 10).map((peer) => {
           const namePart = peer.displayName?.trim() || peer.peerId.slice(0, 10);
           const price =
             typeof peer.inputUsdPerMillion === "number" && typeof peer.outputUsdPerMillion === "number"
@@ -620,8 +770,6 @@ function createConnection(
 
     const turnId = `turn_${randomUUID()}`;
     const userMessageId = `user:${turnId}`;
-    const assistantMessageId = `assistant:${turnId}`;
-    const reasoningId = `reasoning:${turnId}`;
     const controller = new AbortController();
     session.activeTurn = { turnId, controller };
 
@@ -649,106 +797,327 @@ function createConnection(
     emit({ type: "session.turn", sessionId: session.sessionId, turnId, state: "started" });
 
     try {
+      const turnStartedAt = Date.now();
       const currentSettings = await deps.getSettings();
       const mergedEnv = { ...launchEnv, ...session.config.env };
       const conn = resolveConnectionConfig(currentSettings, mergedEnv);
 
+      const mode = effectiveMode(session);
+      const catalog = cachedCatalog?.built;
+      const summary = catalog
+        ? await resolveSummaryWithFallback(catalog, mergedEnv, modelId, controller.signal)
+        : undefined;
+
+      const tools = toolsForMode(mode);
+      const modeHint = modeSystemInstruction(mode, session.persisted.cwd);
       const messages = buildOpenAiMessages(
         session.config.systemPrompt,
         currentSettings.systemPrompt,
+        modeHint,
         session.persisted.turns,
         messageContent,
       );
 
       const temperature = parseTemperature(session.persisted.temperature);
-      const summary = cachedCatalog?.built.summaries.get(modelId);
       const reasoningEffort =
-        summary?.supportsReasoning &&
-        session.persisted.thinkingOption &&
-        session.persisted.thinkingOption !== "default"
+        session.persisted.thinkingOption && session.persisted.thinkingOption !== "default"
           ? session.persisted.thinkingOption
           : undefined;
 
-      let lastReasoning = "";
-      let lastContent = "";
+      let totalPromptTokens = 0;
+      let totalCompletionTokens = 0;
+      let totalCachedTokens = 0;
+      let hasUsage = false;
+      let finalModel = modelId;
+      let lastPeerId: string | undefined;
+      let anyFreeTier = false;
+      const assistantSegments: string[] = [];
+      const reasoningSegments: string[] = [];
+      let lastAssistantId = `assistant:${turnId}`;
+      let lastReasoningId: string | undefined;
 
-      const result = await streamChatCompletion(
-        conn,
-        {
-          model: modelId,
-          messages,
-          reasoningEffort,
-          temperature,
-          pinPeerId: session.persisted.peer,
-        },
-        {
-          onDelta({ content, reasoning }) {
-            if (reasoning && reasoning !== lastReasoning) {
-              lastReasoning = reasoning;
+      for (let step = 0; step < MAX_TOOL_STEPS_PER_TURN; step += 1) {
+        if (controller.signal.aborted) break;
+
+        const stepAssistantId = step === 0 ? `assistant:${turnId}` : `assistant:${turnId}:${step}`;
+        const stepReasoningId = step === 0 ? `reasoning:${turnId}` : `reasoning:${turnId}:${step}`;
+        let lastReasoning = "";
+        let lastContent = "";
+
+        const result = await streamChatCompletion(
+          conn,
+          {
+            model: modelId,
+            messages,
+            ...(tools.length > 0 ? { tools } : {}),
+            reasoningEffort,
+            temperature,
+            pinPeerId: session.persisted.peer,
+          },
+          {
+            onDelta({ content, reasoning }) {
+              if (reasoning && reasoning !== lastReasoning) {
+                lastReasoning = reasoning;
+                lastReasoningId = stepReasoningId;
+                emit({
+                  type: "timeline.item",
+                  sessionId: session.sessionId,
+                  item: { type: "reasoning", id: stepReasoningId, text: reasoning },
+                });
+              }
+              if (content && content !== lastContent) {
+                lastContent = content;
+                lastAssistantId = stepAssistantId;
+                emit({
+                  type: "timeline.item",
+                  sessionId: session.sessionId,
+                  item: { type: "assistant_message", id: stepAssistantId, text: content },
+                });
+              }
+            },
+          },
+          controller.signal,
+        );
+
+        finalModel = result.model || finalModel;
+        if (result.peerId) lastPeerId = result.peerId;
+        if (result.freeTier) anyFreeTier = true;
+
+        if (result.usage) {
+          hasUsage = true;
+          totalPromptTokens += result.usage.promptTokens ?? 0;
+          totalCompletionTokens += result.usage.completionTokens ?? 0;
+          totalCachedTokens += result.usage.cachedInputTokens ?? 0;
+        }
+
+        if (result.reasoning) {
+          reasoningSegments.push(result.reasoning);
+          if (result.reasoning !== lastReasoning) {
+            lastReasoningId = stepReasoningId;
+            emit({
+              type: "timeline.item",
+              sessionId: session.sessionId,
+              item: { type: "reasoning", id: stepReasoningId, text: result.reasoning },
+            });
+          }
+        }
+
+        if (result.content) {
+          assistantSegments.push(result.content);
+          if (result.content !== lastContent) {
+            lastAssistantId = stepAssistantId;
+            emit({
+              type: "timeline.item",
+              sessionId: session.sessionId,
+              item: { type: "assistant_message", id: stepAssistantId, text: result.content },
+            });
+          }
+        } else if (result.toolCalls.length === 0 && assistantSegments.length === 0) {
+          emit({
+            type: "timeline.item",
+            sessionId: session.sessionId,
+            item: { type: "assistant_message", id: stepAssistantId, text: "(empty response)" },
+          });
+        }
+
+        if (result.toolCalls.length === 0) {
+          break;
+        }
+
+        // Push assistant message containing tool_calls and execute each tool call.
+        messages.push({
+          role: "assistant",
+          content: result.content || null,
+          tool_calls: result.toolCalls,
+        });
+
+        let interruptedByDeny = false;
+
+        for (const call of result.toolCalls) {
+          if (controller.signal.aborted) break;
+          const toolName = call.function.name;
+          const args = parseToolArguments(call.function.arguments);
+          const itemId = `tool:${turnId}:${call.id}`;
+          const runningDetail = buildRunningToolDetail(toolName, args, session.persisted.cwd);
+
+          emit({
+            type: "timeline.item",
+            sessionId: session.sessionId,
+            item: {
+              type: "tool_call",
+              id: itemId,
+              callId: call.id,
+              name: toolName,
+              detail: runningDetail,
+              status: "running",
+              error: null,
+            },
+          });
+
+          if (!isToolAllowedInMode(mode, toolName)) {
+            const deniedMsg = `Tool '${toolName}' is not permitted in ${mode} mode.`;
+            emit({
+              type: "timeline.item",
+              sessionId: session.sessionId,
+              item: {
+                type: "tool_call",
+                id: itemId,
+                callId: call.id,
+                name: toolName,
+                detail: runningDetail,
+                status: "failed",
+                error: { message: deniedMsg },
+              },
+            });
+            messages.push({ role: "tool", tool_call_id: call.id, content: `Error: ${deniedMsg}` });
+            continue;
+          }
+
+          if (requiresPermission(mode, toolName)) {
+            const response = await requestToolPermission(
+              session,
+              toolName,
+              args,
+              runningDetail,
+              controller.signal,
+            );
+            if (response.behavior === "deny") {
+              const deniedMsg = response.message || "User denied tool execution.";
               emit({
                 type: "timeline.item",
                 sessionId: session.sessionId,
-                item: { type: "reasoning", id: reasoningId, text: reasoning },
+                item: response.interrupt
+                  ? {
+                      type: "tool_call",
+                      id: itemId,
+                      callId: call.id,
+                      name: toolName,
+                      detail: runningDetail,
+                      status: "canceled",
+                      error: null,
+                    }
+                  : {
+                      type: "tool_call",
+                      id: itemId,
+                      callId: call.id,
+                      name: toolName,
+                      detail: runningDetail,
+                      status: "failed",
+                      error: { message: deniedMsg },
+                    },
               });
-            }
-            if (content && content !== lastContent) {
-              lastContent = content;
-              emit({
-                type: "timeline.item",
-                sessionId: session.sessionId,
-                item: { type: "assistant_message", id: assistantMessageId, text: content },
+              messages.push({
+                role: "tool",
+                tool_call_id: call.id,
+                content: `Permission denied: ${deniedMsg}`,
               });
+              if (response.interrupt) {
+                interruptedByDeny = true;
+                break;
+              }
+              continue;
             }
-          },
-        },
-        controller.signal,
-      );
+          }
 
-      // Ensure final assistant item exists even if empty text arrived.
-      if (result.reasoning && result.reasoning !== lastReasoning) {
-        emit({
-          type: "timeline.item",
-          sessionId: session.sessionId,
-          item: { type: "reasoning", id: reasoningId, text: result.reasoning },
-        });
-      }
-      if (result.content !== lastContent || !lastContent) {
-        emit({
-          type: "timeline.item",
-          sessionId: session.sessionId,
-          item: {
-            type: "assistant_message",
-            id: assistantMessageId,
-            text: result.content || "(empty response)",
-          },
-        });
+          const execResult = await executeWorkspaceTool(
+            toolName,
+            args,
+            session.persisted.cwd,
+            mergedEnv,
+            controller.signal,
+          );
+
+          if (controller.signal.aborted) {
+            emit({
+              type: "timeline.item",
+              sessionId: session.sessionId,
+              item: {
+                type: "tool_call",
+                id: itemId,
+                callId: call.id,
+                name: toolName,
+                detail: execResult.detail,
+                status: "canceled",
+                error: null,
+              },
+            });
+            break;
+          }
+
+          emit({
+            type: "timeline.item",
+            sessionId: session.sessionId,
+            item: execResult.ok
+              ? {
+                  type: "tool_call",
+                  id: itemId,
+                  callId: call.id,
+                  name: toolName,
+                  detail: execResult.detail,
+                  status: "completed",
+                  error: null,
+                }
+              : {
+                  type: "tool_call",
+                  id: itemId,
+                  callId: call.id,
+                  name: toolName,
+                  detail: execResult.detail,
+                  status: "failed",
+                  error: { message: execResult.errorMessage ?? "Tool execution failed" },
+                },
+          });
+
+          messages.push({
+            role: "tool",
+            tool_call_id: call.id,
+            content: execResult.outputText,
+          });
+        }
+
+        if (interruptedByDeny) {
+          controller.abort();
+          break;
+        }
       }
 
-      const estimatedCost = result.freeTier
+      if (controller.signal.aborted) {
+        emit({
+          type: "session.turn",
+          sessionId: session.sessionId,
+          turnId,
+          state: "canceled",
+        });
+        return;
+      }
+
+      const combinedUsage = hasUsage
+        ? {
+            promptTokens: totalPromptTokens,
+            completionTokens: totalCompletionTokens,
+            cachedInputTokens: totalCachedTokens || undefined,
+            totalTokens: totalPromptTokens + totalCompletionTokens,
+          }
+        : undefined;
+
+      const estimatedCost = anyFreeTier
         ? 0
         : estimateTurnCostUsd(
             summary,
-            result.peerId,
-            result.usage?.promptTokens,
-            result.usage?.completionTokens,
-            result.usage?.cachedInputTokens,
+            lastPeerId,
+            combinedUsage?.promptTokens,
+            combinedUsage?.completionTokens,
+            combinedUsage?.cachedInputTokens,
           );
 
-      const usage: ProviderUsage | undefined = result.usage
+      const usage: ProviderUsage | undefined = combinedUsage
         ? {
-            inputTokens: result.usage.promptTokens,
-            cachedInputTokens: result.usage.cachedInputTokens,
-            outputTokens: result.usage.completionTokens,
+            inputTokens: combinedUsage.promptTokens,
+            cachedInputTokens: combinedUsage.cachedInputTokens,
+            outputTokens: combinedUsage.completionTokens,
             ...(estimatedCost !== undefined ? { totalCostUsd: estimatedCost } : {}),
             ...(summary?.contextWindow ? { contextWindowMaxTokens: summary.contextWindow } : {}),
-            ...(result.usage.totalTokens !== undefined
-              ? { contextWindowUsedTokens: result.usage.totalTokens }
-              : result.usage.promptTokens !== undefined
-                ? {
-                    contextWindowUsedTokens:
-                      result.usage.promptTokens + (result.usage.completionTokens ?? 0),
-                  }
-                : {}),
+            contextWindowUsedTokens: combinedUsage.totalTokens,
           }
         : undefined;
 
@@ -756,12 +1125,16 @@ function createConnection(
         emit({ type: "session.usage", sessionId: session.sessionId, turnId, usage });
       }
 
-      const metrics = buildTurnMetrics(result.model, result.elapsedMs, result.usage, {
-        peerId: result.peerId,
+      const elapsedMs = Date.now() - turnStartedAt;
+      const metrics = buildTurnMetrics(finalModel, elapsedMs, combinedUsage, {
+        peerId: lastPeerId,
         summary,
         estimatedCost,
-        freeTier: result.freeTier,
+        freeTier: anyFreeTier || undefined,
       });
+
+      const finalAssistantText = assistantSegments.join("\n\n");
+      const finalReasoningText = reasoningSegments.join("\n\n");
 
       const persistedTurn: PersistedTurn = {
         turnId,
@@ -769,10 +1142,12 @@ function createConnection(
         clientMessageId: prompt.clientMessageId,
         userText: displayText,
         userContent: messageContent,
-        assistantMessageId,
-        assistantText: result.content,
-        ...(result.reasoning ? { reasoningId, reasoningText: result.reasoning } : {}),
-        model: result.model,
+        assistantMessageId: lastAssistantId,
+        assistantText: finalAssistantText,
+        ...(finalReasoningText && lastReasoningId
+          ? { reasoningId: lastReasoningId, reasoningText: finalReasoningText }
+          : {}),
+        model: finalModel,
         metrics,
         usage,
         createdAt: new Date().toISOString(),
@@ -835,6 +1210,7 @@ function createConnection(
     try {
       const next = validateConfigChanges(session.persisted, input.changes);
       session.persisted.model = next.model;
+      session.persisted.mode = next.mode;
       session.persisted.thinkingOption = next.thinkingOption;
       session.persisted.peer = next.peer;
       session.persisted.temperature = next.temperature;
@@ -855,15 +1231,18 @@ function createConnection(
             : [],
           defaultModel: session.persisted.model,
           summaries: new Map(),
+          aliasIndex: new Map(),
           totalTextModels: 0,
           healthyTextModels: 0,
         };
       }
 
+      const summary = await resolveSummaryWithFallback(catalog, mergedEnv, session.persisted.model);
+
       emit({
         type: "session.config",
         sessionId: session.sessionId,
-        config: buildConfigState(session, catalog),
+        config: buildConfigState(session, catalog, summary),
       });
       emit({ type: "request.completed", requestId: input.requestId });
     } catch (error) {
@@ -937,9 +1316,27 @@ function createConnection(
       case "session.configure":
         void handleConfigure(input);
         return;
+      case "session.permission": {
+        const session = sessions.get(input.sessionId);
+        if (!session) return;
+        const resolver = session.pendingPermissions.get(input.permissionId);
+        if (resolver) {
+          session.pendingPermissions.delete(input.permissionId);
+          emit({
+            type: "session.permission_resolved",
+            sessionId: input.sessionId,
+            permissionId: input.permissionId,
+          });
+          resolver(input.response);
+        }
+        return;
+      }
       case "session.interrupt": {
         const session = sessions.get(input.sessionId);
-        session?.activeTurn?.controller.abort();
+        if (session) {
+          resolveAllPendingPermissions(session, "Interrupted");
+          session.activeTurn?.controller.abort();
+        }
         emit({ type: "request.completed", requestId: input.requestId });
         return;
       }
@@ -964,13 +1361,15 @@ function createConnection(
       }
       case "session.close": {
         const session = sessions.get(input.sessionId);
-        session?.activeTurn?.controller.abort();
+        if (session) {
+          resolveAllPendingPermissions(session, "Session closed");
+          session.activeTurn?.controller.abort();
+        }
         sessions.delete(input.sessionId);
         emit({ type: "session.closed", sessionId: input.sessionId });
         emit({ type: "request.completed", requestId: input.requestId });
         return;
       }
-      case "session.permission":
       case "session.can_stop_runtime":
         return;
     }
@@ -998,6 +1397,7 @@ function createConnection(
       }
       pendingRequests.clear();
       for (const session of sessions.values()) {
+        resolveAllPendingPermissions(session, "Connection closed");
         session.activeTurn?.controller.abort();
       }
       sessions.clear();
@@ -1053,13 +1453,21 @@ function parseTemperature(value: string | undefined): number | undefined {
 function validateConfigChanges(
   current: PersistedSession,
   changes: ProviderConfigChanges,
-): Pick<PersistedSession, "model" | "thinkingOption" | "peer" | "temperature"> {
+): Pick<PersistedSession, "model" | "mode" | "thinkingOption" | "peer" | "temperature"> {
   let model = current.model;
   if (changes.model !== undefined) {
     model = changes.model === null ? undefined : changes.model;
   }
-  if (changes.mode !== undefined && changes.mode !== null && changes.mode !== "chat") {
-    throw new Error(`Unsupported mode: ${changes.mode}`);
+
+  let mode = current.mode && isAntseedModeId(current.mode) ? current.mode : DEFAULT_MODE;
+  if (changes.mode !== undefined) {
+    if (changes.mode === null) {
+      mode = DEFAULT_MODE;
+    } else if (isAntseedModeId(changes.mode)) {
+      mode = changes.mode;
+    } else {
+      throw new Error(`Unsupported mode: ${changes.mode}`);
+    }
   }
 
   let thinkingOption = current.thinkingOption ?? "default";
@@ -1076,7 +1484,6 @@ function validateConfigChanges(
   let peer = current.peer ?? "auto";
   let temperature = current.temperature ?? "default";
 
-  // Reset pinned peer when switching models unless caller explicitly sets a peer.
   if (changes.model && changes.model !== current.model && changes.providerOptions?.peer === undefined) {
     peer = "auto";
   }
@@ -1105,7 +1512,7 @@ function validateConfigChanges(
     }
   }
 
-  return { model, thinkingOption, peer, temperature };
+  return { model, mode, thinkingOption, peer, temperature };
 }
 
 async function convertPromptContent(
@@ -1230,13 +1637,16 @@ async function convertPromptContent(
 function buildOpenAiMessages(
   sessionSystemPrompt: string | undefined,
   defaultSystemPrompt: string,
+  modeInstruction: string | undefined,
   history: readonly PersistedTurn[],
   currentUserContent: string | ChatContentPart[],
 ): ChatMessage[] {
   const messages: ChatMessage[] = [];
-  const systemParts = [defaultSystemPrompt.trim(), (sessionSystemPrompt ?? "").trim()].filter(
-    Boolean,
-  );
+  const systemParts = [
+    defaultSystemPrompt.trim(),
+    (modeInstruction ?? "").trim(),
+    (sessionSystemPrompt ?? "").trim(),
+  ].filter(Boolean);
   if (systemParts.length > 0) {
     messages.push({ role: "system", content: systemParts.join("\n\n") });
   }

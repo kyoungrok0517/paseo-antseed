@@ -5,6 +5,7 @@ import {
 import {
   parseOpenAiChunkPayload,
   SseStreamParser,
+  type StreamToolCallDelta,
   type StreamUsage,
 } from "./stream-parser";
 
@@ -81,14 +82,34 @@ export type ChatContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } };
 
-export interface ChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string | ChatContentPart[];
+export interface OpenAiToolCall {
+  id: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
 }
+
+export interface OpenAiToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export type ChatMessage =
+  | { role: "system"; content: string }
+  | { role: "user"; content: string | ChatContentPart[] }
+  | { role: "assistant"; content: string | null; tool_calls?: OpenAiToolCall[] }
+  | { role: "tool"; tool_call_id: string; content: string };
 
 export interface ChatCompletionRequest {
   model: string;
   messages: ChatMessage[];
+  tools?: readonly OpenAiToolDefinition[];
   reasoningEffort?: string;
   temperature?: number;
   pinPeerId?: string;
@@ -101,6 +122,7 @@ export interface ChatStreamCallbacks {
 export interface ChatCompletionResult {
   content: string;
   reasoning: string;
+  toolCalls: OpenAiToolCall[];
   model: string;
   usage?: StreamUsage;
   finishReason?: string;
@@ -202,7 +224,6 @@ export async function fetchAntseedModels(
     if (!response.ok) {
       const message = await readErrorMessage(response);
       lastError = new Error(message);
-      // Only fall back to unfiltered /v1/models on 400/404/422; auth/network errors should fail fast.
       if (i === 0 && (response.status === 400 || response.status === 404 || response.status === 422)) {
         continue;
       }
@@ -220,6 +241,61 @@ export async function fetchAntseedModels(
   }
 
   throw lastError ?? new Error("Failed to fetch Antseed models");
+}
+
+export async function fetchAntseedModelById(
+  config: AntseedConnectionConfig,
+  modelId: string,
+  signal?: AbortSignal,
+): Promise<AntseedModelEntry | null> {
+  try {
+    const url = `${config.baseUrl}/v1/models/${encodeURIComponent(modelId)}`;
+    const response = await fetch(url, {
+      method: "GET",
+      headers: buildHeaders(config),
+      signal: signal as RequestInit["signal"],
+    });
+    if (!response.ok) return null;
+    const payload = (await response.json()) as Partial<AntseedModelEntry>;
+    if (!payload || typeof payload !== "object" || typeof payload.id !== "string") {
+      return null;
+    }
+    return payload as AntseedModelEntry;
+  } catch {
+    return null;
+  }
+}
+
+function accumulateToolCalls(
+  target: Map<number, { id: string; name: string; arguments: string }>,
+  deltas: readonly StreamToolCallDelta[],
+): void {
+  for (const delta of deltas) {
+    let existing = target.get(delta.index);
+    if (!existing) {
+      existing = { id: delta.id ?? `call_${delta.index}`, name: "", arguments: "" };
+      target.set(delta.index, existing);
+    }
+    if (delta.id) existing.id = delta.id;
+    if (delta.name) existing.name += delta.name;
+    if (delta.argumentsDelta) existing.arguments += delta.argumentsDelta;
+  }
+}
+
+function finalizeToolCalls(
+  target: Map<number, { id: string; name: string; arguments: string }>,
+): OpenAiToolCall[] {
+  return [...target.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .filter(([, call]) => call.name.length > 0)
+    .map(([, call]) => ({
+      id: call.id,
+      type: "function" as const,
+      function: {
+        name: call.name,
+        arguments: call.arguments || "{}",
+      },
+    }));
 }
 
 export async function streamChatCompletion(
@@ -243,6 +319,9 @@ export async function streamChatCompletion(
     stream: true,
     stream_options: { include_usage: true },
   };
+  if (request.tools && request.tools.length > 0) {
+    body.tools = request.tools;
+  }
   if (request.reasoningEffort && request.reasoningEffort !== "default") {
     body.reasoning_effort = request.reasoningEffort;
   }
@@ -267,17 +346,19 @@ export async function streamChatCompletion(
     response.headers.get("x-antseed-peer") ??
     undefined;
   const freeTierHeader = response.headers.get("x-antseed-free-tier");
-  const freeTier =
-    freeTierHeader === "true" || freeTierHeader === "1" ? true : undefined;
+  const freeTier = freeTierHeader === "true" || freeTierHeader === "1" ? true : undefined;
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>();
 
-  // Graceful fallback if a seller returns non-streaming JSON despite stream: true.
   if (contentType.includes("application/json") && !contentType.includes("text/event-stream")) {
     const rawText = await response.text();
     const update = parseOpenAiChunkPayload(rawText);
     if (update.errorMessage) {
       throw new Error(update.errorMessage);
+    }
+    if (update.toolCallDeltas) {
+      accumulateToolCalls(toolCallMap, update.toolCallDeltas);
     }
     const content = update.contentDelta ?? "";
     const reasoning = update.reasoningDelta ?? "";
@@ -285,10 +366,13 @@ export async function streamChatCompletion(
     return {
       content,
       reasoning,
+      toolCalls: finalizeToolCalls(toolCallMap),
       model: update.model ?? request.model,
       usage: update.usage,
       finishReason: update.finishReason,
-      peerId: peerIdHeader ?? (request.pinPeerId && request.pinPeerId !== "auto" ? request.pinPeerId : undefined),
+      peerId:
+        peerIdHeader ??
+        (request.pinPeerId && request.pinPeerId !== "auto" ? request.pinPeerId : undefined),
       freeTier,
       elapsedMs: Date.now() - startedAt,
     };
@@ -326,6 +410,9 @@ export async function streamChatCompletion(
         reasoning += update.reasoningDelta;
         changed = true;
       }
+      if (update.toolCallDeltas) {
+        accumulateToolCalls(toolCallMap, update.toolCallDeltas);
+      }
     }
     if (changed) {
       const now = Date.now();
@@ -352,16 +439,18 @@ export async function streamChatCompletion(
     reader.releaseLock();
   }
 
-  // Always deliver final complete snapshot.
   callbacks.onDelta({ content, reasoning });
 
   return {
     content,
     reasoning,
+    toolCalls: finalizeToolCalls(toolCallMap),
     model: resolvedModel,
     usage,
     finishReason,
-    peerId: peerIdHeader ?? (request.pinPeerId && request.pinPeerId !== "auto" ? request.pinPeerId : undefined),
+    peerId:
+      peerIdHeader ??
+      (request.pinPeerId && request.pinPeerId !== "auto" ? request.pinPeerId : undefined),
     freeTier,
     elapsedMs: Date.now() - startedAt,
   };

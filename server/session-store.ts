@@ -26,6 +26,7 @@ export interface PersistedSession {
   cwd: string;
   title?: string;
   model?: string;
+  mode?: string;
   thinkingOption?: string;
   peer?: string;
   temperature?: string;
@@ -76,6 +77,7 @@ export class SessionStore {
         cwd: typeof parsed.cwd === "string" ? parsed.cwd : "",
         title: typeof parsed.title === "string" ? parsed.title : undefined,
         model: typeof parsed.model === "string" ? parsed.model : undefined,
+        mode: typeof parsed.mode === "string" ? parsed.mode : undefined,
         thinkingOption: typeof parsed.thinkingOption === "string" ? parsed.thinkingOption : undefined,
         peer: typeof parsed.peer === "string" ? parsed.peer : undefined,
         temperature: typeof parsed.temperature === "string" ? parsed.temperature : undefined,

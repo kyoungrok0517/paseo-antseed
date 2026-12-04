@@ -1,6 +1,6 @@
 {
   "name": "paseo-antseed",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Paseo provider plugin for Antseed peer-to-peer AI inference models",
   "license": "MIT",
   "repository": {
