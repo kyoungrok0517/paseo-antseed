@@ -1,0 +1,9 @@
+{
+  "id": "paseo-antseed",
+  "name": "Antseed",
+  "description": "Use Antseed peer-to-peer AI models directly in Paseo's Chat interface.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.0"
+  }
+}
