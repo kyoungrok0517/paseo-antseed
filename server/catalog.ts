@@ -33,6 +33,7 @@ export interface ModelSummary {
   supportsImage: boolean;
   supportsTools: boolean;
   contextWindow?: number;
+  maxOutputTokens?: number;
   lowestInputUsdPerMillion?: number;
   lowestOutputUsdPerMillion?: number;
   bestReputation: number;
@@ -83,6 +84,41 @@ function peerReputation(peer: AntseedPeerOffer): number {
   return peer.effectiveReputationScore ?? peer.reputationScore ?? peer.onChainReputationScore ?? 0;
 }
 
+export function lowerMedian(values: readonly (number | undefined)[]): number | undefined {
+  const positive = values
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0)
+    .sort((a, b) => a - b);
+  if (positive.length === 0) return undefined;
+  return Math.trunc(positive[Math.floor((positive.length - 1) / 2)]!);
+}
+
+export function resolveEffectiveTokenLimits(
+  summary: ModelSummary | undefined,
+  pinnedPeerId: string | undefined,
+  configuredMaxOutputTokens: number,
+): { contextWindow?: number; maxTokens?: number } {
+  const pinnedPeer =
+    pinnedPeerId && pinnedPeerId !== "auto" && summary
+      ? summary.allPeers.find((p) => p.peerId === pinnedPeerId)
+      : undefined;
+
+  const contextWindow =
+    pinnedPeer?.capabilities?.contextWindow ?? summary?.contextWindow;
+
+  const peerOrModelMaxOut =
+    pinnedPeer?.capabilities?.maxOutputTokens ?? summary?.maxOutputTokens;
+
+  let maxTokens: number | undefined;
+  if (configuredMaxOutputTokens > 0) {
+    maxTokens =
+      peerOrModelMaxOut !== undefined
+        ? Math.min(Math.trunc(configuredMaxOutputTokens), Math.trunc(peerOrModelMaxOut))
+        : Math.trunc(configuredMaxOutputTokens);
+  }
+
+  return { contextWindow, maxTokens };
+}
+
 export function summarizeModel(entry: AntseedModelEntry): ModelSummary {
   const allPeers = Array.isArray(entry.peers) ? entry.peers : [];
   const healthyPeers = allPeers
@@ -107,15 +143,27 @@ export function summarizeModel(entry: AntseedModelEntry): ModelSummary {
     entry.capabilities?.tool_use === true ||
     referencePeers.some((p) => p.capabilities?.toolUse === true);
 
-  let contextWindow = typeof entry.context_length === "number" ? entry.context_length : undefined;
-  if (contextWindow === undefined) {
-    for (const peer of referencePeers) {
-      const cw = peer.capabilities?.contextWindow;
-      if (typeof cw === "number" && (contextWindow === undefined || cw > contextWindow)) {
-        contextWindow = cw;
-      }
-    }
-  }
+  // Use lower median across healthy peers (aligned with opencode-antseed) so a single outlier
+  // peer does not inflate the reported context window or output ceiling.
+  const peerContextMedian = lowerMedian(referencePeers.map((p) => p.capabilities?.contextWindow));
+  const entryContext =
+    typeof entry.context_length === "number" && entry.context_length > 0
+      ? Math.trunc(entry.context_length)
+      : undefined;
+  const contextWindow =
+    peerContextMedian !== undefined && entryContext !== undefined
+      ? Math.min(peerContextMedian, entryContext)
+      : (peerContextMedian ?? entryContext);
+
+  const peerMaxOutputMedian = lowerMedian(referencePeers.map((p) => p.capabilities?.maxOutputTokens));
+  const entryMaxOutput =
+    typeof entry.max_output_tokens === "number" && entry.max_output_tokens > 0
+      ? Math.trunc(entry.max_output_tokens)
+      : undefined;
+  const maxOutputTokens =
+    peerMaxOutputMedian !== undefined && entryMaxOutput !== undefined
+      ? Math.min(peerMaxOutputMedian, entryMaxOutput)
+      : (peerMaxOutputMedian ?? entryMaxOutput);
 
   let lowestInputUsdPerMillion: number | undefined;
   let lowestOutputUsdPerMillion: number | undefined;
@@ -142,6 +190,7 @@ export function summarizeModel(entry: AntseedModelEntry): ModelSummary {
     supportsImage,
     supportsTools,
     contextWindow,
+    maxOutputTokens,
     lowestInputUsdPerMillion,
     lowestOutputUsdPerMillion,
     bestReputation,

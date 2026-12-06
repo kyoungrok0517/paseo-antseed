@@ -31,6 +31,21 @@ const SORT_OPTIONS: readonly { label: string; value: AntseedSortBy }[] = [
   { label: "Model name (A-Z)", value: "name" },
 ];
 
+const MAX_OUTPUT_TOKEN_OPTIONS: readonly { label: string; value: string }[] = [
+  { label: "Auto (seller default)", value: "0" },
+  { label: "4,096 tokens", value: "4096" },
+  { label: "8,192 tokens", value: "8192" },
+  { label: "16,384 tokens", value: "16384" },
+  { label: "32,768 tokens", value: "32768" },
+  { label: "65,536 tokens", value: "65536" },
+];
+
+function isDirectBuyerDraft(values: AntseedSettings): boolean {
+  if (values.apiKey.trim().length > 0) return false;
+  const trimmed = values.baseUrl.trim();
+  return trimmed === "" || /:8377(\/|$)/.test(trimmed);
+}
+
 export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(antseedSettings);
   const testConnection = useRpc(testConnectionRpc);
@@ -57,9 +72,10 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     mutationFn: testConnection,
     onSuccess(result) {
       if (result.ok) {
+        const modeText = result.connectionMode === "gateway" ? "Gateway" : "Direct Buyer";
         toast.show(
-          `Connected to ${result.baseUrl} (${result.healthyModelCount} healthy / ${result.modelCount} chat models, ${result.latencyMs}ms)`,
-          { variant: "success" },
+          `Connected via ${modeText} (${result.healthyModelCount} healthy / ${result.modelCount} chat models, ${result.latencyMs}ms)`,
+          { variant: result.connectionMode === "gateway" ? "success" : "warning" },
         );
       } else {
         toast.error(result.error ?? `Failed to connect to ${result.baseUrl}`);
@@ -90,6 +106,10 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       },
       okText: {
         color: theme.colors.statusSuccess,
+        fontSize: 13,
+      },
+      warnText: {
+        color: theme.colors.statusWarning,
         fontSize: 13,
       },
       dangerText: {
@@ -157,6 +177,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const current = draft ?? settings.values;
   const activeRevision = draftRevision ?? settings.revision;
+  const directBuyerWarning = isDirectBuyerDraft(current);
 
   const updateDraft = <K extends keyof AntseedSettings>(key: K, value: AntseedSettings[K]) => {
     setDraft((prev) => ({ ...(prev ?? settings.values), [key]: value }));
@@ -189,31 +210,24 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     }
   };
 
-  const handleToggleImmediate = async (key: "onlyHealthyModels", value: boolean) => {
-    const next: AntseedSettings = { ...current, [key]: value };
+  const handleImmediateUpdate = async (patch: Partial<AntseedSettings>, message: string) => {
+    const next: AntseedSettings = { ...current, ...patch };
     setDraft(next);
     if (!dirty) {
       const ok = await settings.save(next, settings.revision);
       if (ok) {
-        toast.show("Saved", { variant: "success" });
+        toast.show(message, { variant: "success" });
       }
     } else {
       setDirty(true);
     }
   };
 
-  const handleSortImmediate = async (value: AntseedSortBy) => {
-    const next: AntseedSettings = { ...current, sortBy: value };
-    setDraft(next);
-    if (!dirty) {
-      const ok = await settings.save(next, settings.revision);
-      if (ok) {
-        toast.show("Model sort updated", { variant: "success" });
-      }
-    } else {
-      setDirty(true);
-    }
-  };
+  const maxTokensSelectValue = MAX_OUTPUT_TOKEN_OPTIONS.some(
+    (opt) => opt.value === String(current.maxOutputTokens),
+  )
+    ? String(current.maxOutputTokens)
+    : "0";
 
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>
@@ -221,23 +235,37 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsInput
             label="Antseed endpoint URL"
-            hint="Local buyer default is http://127.0.0.1:8377. Also supports an Antseed gateway URL."
-            placeholder={DEFAULT_ANTSEED_BASE_URL}
+            hint="Recommended: Gateway http://127.0.0.1:8379 (enforces Gateway policies & Console logs). Local Buyer default is http://127.0.0.1:8377."
+            placeholder="http://127.0.0.1:8379"
             initialValue={current.baseUrl}
             error={baseUrlError}
             onChangeText={(text) => updateDraft("baseUrl", text)}
           />
           <SettingsInput
-            label="Gateway API key (optional)"
-            hint="Leave empty for local Antseed buyer. For a gateway, you can also set ANTSEED_API_KEY in daemon env."
-            placeholder="Optional Bearer token"
+            label="Gateway API key (recommended)"
+            hint="Required for Antseed Gateway (:8379). Leave empty only for local Buyer (:8377). You can also set ANTSEED_API_KEY in daemon env."
+            placeholder="antseed_..."
             initialValue={current.apiKey}
             secureTextEntry
             onChangeText={(text) => updateDraft("apiKey", text)}
           />
+          <SettingsRow label="Routing mode">
+            <View>
+              <Text style={directBuyerWarning ? styles.warnText : styles.okText}>
+                {directBuyerWarning
+                  ? "Direct Buyer (:8377) — Gateway policies & Console stats bypassed"
+                  : "Antseed Gateway — Gateway policies, budgets & Console logs active"}
+              </Text>
+              {directBuyerWarning ? (
+                <Text style={styles.sampleModels}>
+                  To enforce Gateway max $/1M limits and track usage in Console, create a Gateway API key and point to http://127.0.0.1:8379.
+                </Text>
+              ) : null}
+            </View>
+          </SettingsRow>
           <SettingsAction
             label="Test connection"
-            hint="Queries /v1/models on the configured endpoint"
+            hint="Queries /v1/models and detects Gateway vs Direct Buyer"
             actionLabel={probe.isPending ? "Testing..." : "Test"}
             disabled={probe.isPending}
             onPress={() => {
@@ -250,11 +278,32 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           {probe.data ? (
             <SettingsRow label="Last connection check">
               <View>
-                <Text style={probe.data.ok ? styles.okText : styles.dangerText}>
+                <Text
+                  style={
+                    !probe.data.ok
+                      ? styles.dangerText
+                      : probe.data.connectionMode === "gateway"
+                        ? styles.okText
+                        : styles.warnText
+                  }
+                >
                   {probe.data.ok
-                    ? `Reachable (${probe.data.healthyModelCount} healthy / ${probe.data.modelCount} chat models · ${probe.data.latencyMs}ms)`
+                    ? `${probe.data.connectionMode === "gateway" ? "Gateway" : "Direct Buyer"} reachable (${probe.data.healthyModelCount} healthy / ${probe.data.modelCount} chat models · ${probe.data.latencyMs}ms)`
                     : (probe.data.error ?? "Connection failed")}
                 </Text>
+                {probe.data.keyLabel || probe.data.workspaceName ? (
+                  <Text style={styles.sampleModels}>
+                    {[
+                      probe.data.keyLabel ? `Key: ${probe.data.keyLabel}` : null,
+                      probe.data.workspaceName ? `Workspace: ${probe.data.workspaceName}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </Text>
+                ) : null}
+                {probe.data.warning ? (
+                  <Text style={styles.sampleModels}>{probe.data.warning}</Text>
+                ) : null}
                 {probe.data.ok && probe.data.sampleModels.length > 0 ? (
                   <Text style={styles.sampleModels}>
                     Sample: {probe.data.sampleModels.join(", ")}
@@ -281,7 +330,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             value={current.onlyHealthyModels}
             disabled={settings.saving}
             onValueChange={(value) => {
-              void handleToggleImmediate("onlyHealthyModels", value);
+              void handleImmediateUpdate({ onlyHealthyModels: value }, "Saved");
             }}
           />
           <SettingsSelect
@@ -291,7 +340,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             options={SORT_OPTIONS}
             disabled={settings.saving}
             onValueChange={(value) => {
-              void handleSortImmediate(value);
+              void handleImmediateUpdate({ sortBy: value }, "Model sort updated");
             }}
           />
         </SettingsCard>
@@ -299,6 +348,20 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
       <SettingsSection title="Defaults">
         <SettingsCard>
+          <SettingsSelect
+            label="Max output tokens"
+            hint="Auto leaves max_tokens unset to avoid rejecting lower-cap peers. Any fixed cap is automatically clamped to the peer/model lower-median limit."
+            value={maxTokensSelectValue}
+            options={MAX_OUTPUT_TOKEN_OPTIONS}
+            disabled={settings.saving}
+            onValueChange={(value) => {
+              const parsed = Number.parseInt(value, 10);
+              void handleImmediateUpdate(
+                { maxOutputTokens: Number.isFinite(parsed) && parsed >= 0 ? parsed : 0 },
+                "Max output tokens updated",
+              );
+            }}
+          />
           <SettingsInput
             label="Default system prompt (optional)"
             hint="Prepended to Antseed chat sessions when set"

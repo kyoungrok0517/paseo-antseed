@@ -67,6 +67,22 @@ describe("createAntseedProvider", () => {
       const parsedBody = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null;
       requests.push({ url: req.url ?? "", headers: req.headers, body: parsedBody });
 
+      if (req.url === "/v1/key") {
+        if (req.headers.authorization === "Bearer gw-test-key") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              key: { label: "paseo" },
+              workspace: { name: "Default" },
+            }),
+          );
+        } else {
+          res.writeHead(404);
+          res.end();
+        }
+        return;
+      }
+
       if (req.url?.startsWith("/v1/models")) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
@@ -223,7 +239,23 @@ describe("createAntseedProvider", () => {
     const status = await provider.status!({});
     expect(status.available).toBe(true);
     expect(status.diagnostic).toContain(baseUrl);
+    expect(status.diagnostic).toContain("Direct Buyer");
     expect(status.diagnostic).toContain("Chat models: 2");
+
+    // Verify Gateway detection when API key is configured and /v1/key responds
+    const gatewayProvider = createAntseedProvider({
+      settings: createFakeSettings({
+        ...DEFAULT_ANTSEED_SETTINGS,
+        baseUrl,
+        apiKey: "gw-test-key",
+      }),
+      store: new SessionStore(tmpDir),
+    });
+    const gwStatus = await gatewayProvider.status!({});
+    expect(gwStatus.available).toBe(true);
+    expect(gwStatus.diagnostic).toContain("Antseed Gateway");
+    expect(gwStatus.diagnostic).toContain("Gateway key: paseo");
+    expect(gwStatus.diagnostic).toContain("Workspace: Default");
 
     const conn = await provider.connect({
       versions: [1],

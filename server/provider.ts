@@ -26,6 +26,8 @@ import {
 import {
   fetchAntseedModelById,
   fetchAntseedModels,
+  inferConnectionMode,
+  probeGatewayKeyInfo,
   resolveConnectionConfig,
   streamChatCompletion,
   type AntseedConnectionConfig,
@@ -40,6 +42,7 @@ import {
   formatUsdPerMillion,
   indexModelSummary,
   REASONING_THINKING_OPTIONS,
+  resolveEffectiveTokenLimits,
   summarizeModel,
   TEMPERATURE_CHOICES,
   type BuiltCatalog,
@@ -148,16 +151,24 @@ export function createAntseedProvider({
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3_500);
       try {
-        const rawModels = await fetchAntseedModels(conn, controller.signal);
+        const [rawModels, keyInfo] = await Promise.all([
+          fetchAntseedModels(conn, controller.signal),
+          probeGatewayKeyInfo(conn, controller.signal),
+        ]);
         const built = buildCatalog(rawModels, currentSettings);
-        const modeLabel = conn.apiKey ? "Gateway (API key)" : "Local Buyer (no key)";
+        const mode = inferConnectionMode(conn, keyInfo);
+        const lines = [
+          `Endpoint: ${conn.baseUrl}`,
+          mode === "gateway"
+            ? "Mode: Antseed Gateway (routing policies & console accounting active)"
+            : "Mode: Direct Buyer (bypasses Gateway policies & console accounting)",
+        ];
+        if (keyInfo.keyLabel) lines.push(`Gateway key: ${keyInfo.keyLabel}`);
+        if (keyInfo.workspaceName) lines.push(`Workspace: ${keyInfo.workspaceName}`);
+        lines.push(`Chat models: ${built.models.length} (${built.healthyTextModels} healthy)`);
         return {
           available: true,
-          diagnostic: [
-            `Endpoint: ${conn.baseUrl}`,
-            `Auth: ${modeLabel}`,
-            `Chat models: ${built.models.length} (${built.healthyTextModels} healthy)`,
-          ].join("\n"),
+          diagnostic: lines.join("\n"),
         };
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -823,6 +834,11 @@ function createConnection(
         session.persisted.thinkingOption && session.persisted.thinkingOption !== "default"
           ? session.persisted.thinkingOption
           : undefined;
+      const tokenLimits = resolveEffectiveTokenLimits(
+        summary,
+        session.persisted.peer,
+        currentSettings.maxOutputTokens,
+      );
 
       let totalPromptTokens = 0;
       let totalCompletionTokens = 0;
@@ -852,6 +868,7 @@ function createConnection(
             ...(tools.length > 0 ? { tools } : {}),
             reasoningEffort,
             temperature,
+            ...(tokenLimits.maxTokens ? { maxTokens: tokenLimits.maxTokens } : {}),
             pinPeerId: session.persisted.peer,
           },
           {
@@ -1116,7 +1133,7 @@ function createConnection(
             cachedInputTokens: combinedUsage.cachedInputTokens,
             outputTokens: combinedUsage.completionTokens,
             ...(estimatedCost !== undefined ? { totalCostUsd: estimatedCost } : {}),
-            ...(summary?.contextWindow ? { contextWindowMaxTokens: summary.contextWindow } : {}),
+            ...(tokenLimits.contextWindow ? { contextWindowMaxTokens: tokenLimits.contextWindow } : {}),
             contextWindowUsedTokens: combinedUsage.totalTokens,
           }
         : undefined;

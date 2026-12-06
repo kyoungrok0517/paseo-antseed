@@ -12,6 +12,12 @@ export const antseedSettingsSchema = z.object({
   defaultModel: z.string().default(""),
   onlyHealthyModels: z.boolean().default(true),
   sortBy: antseedSortBySchema.default("peers"),
+  /**
+   * Optional max_tokens cap for /v1/chat/completions.
+   * 0 = auto (let the routed seller apply its own limit; avoids 400 errors on lower-cap peers).
+   * >0 = send max_tokens capped by the model/peer lower-median maxOutputTokens when known.
+   */
+  maxOutputTokens: z.number().int().min(0).default(0),
   systemPrompt: z.string().default(""),
 });
 

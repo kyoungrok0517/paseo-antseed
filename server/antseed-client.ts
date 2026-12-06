@@ -112,7 +112,14 @@ export interface ChatCompletionRequest {
   tools?: readonly OpenAiToolDefinition[];
   reasoningEffort?: string;
   temperature?: number;
+  maxTokens?: number;
   pinPeerId?: string;
+}
+
+export interface AntseedGatewayKeyInfo {
+  isGateway: boolean;
+  keyLabel?: string;
+  workspaceName?: string;
 }
 
 export interface ChatStreamCallbacks {
@@ -243,6 +250,75 @@ export async function fetchAntseedModels(
   throw lastError ?? new Error("Failed to fetch Antseed models");
 }
 
+export async function probeGatewayKeyInfo(
+  config: AntseedConnectionConfig,
+  signal?: AbortSignal,
+): Promise<AntseedGatewayKeyInfo> {
+  if (!config.apiKey) {
+    return { isGateway: false };
+  }
+  try {
+    const response = await fetch(`${config.baseUrl}/v1/key`, {
+      method: "GET",
+      headers: buildHeaders(config),
+      signal: signal as RequestInit["signal"],
+    });
+    if (!response.ok) {
+      return { isGateway: false };
+    }
+    const payload = (await response.json()) as Record<string, unknown>;
+    if (!payload || typeof payload !== "object") {
+      return { isGateway: true };
+    }
+    const keyObj =
+      payload.key && typeof payload.key === "object"
+        ? (payload.key as Record<string, unknown>)
+        : payload;
+    const wsObj =
+      payload.workspace && typeof payload.workspace === "object"
+        ? (payload.workspace as Record<string, unknown>)
+        : undefined;
+    const keyLabel =
+      typeof keyObj.label === "string" && keyObj.label.trim()
+        ? keyObj.label.trim()
+        : typeof keyObj.name === "string" && keyObj.name.trim()
+          ? keyObj.name.trim()
+          : undefined;
+    const workspaceName =
+      typeof wsObj?.name === "string" && wsObj.name.trim()
+        ? wsObj.name.trim()
+        : typeof payload.workspaceName === "string" && payload.workspaceName.trim()
+          ? payload.workspaceName.trim()
+          : undefined;
+    return { isGateway: true, keyLabel, workspaceName };
+  } catch {
+    return { isGateway: false };
+  }
+}
+
+export function inferConnectionMode(
+  config: AntseedConnectionConfig,
+  keyInfo?: AntseedGatewayKeyInfo,
+): "gateway" | "buyer_direct" | "unknown" {
+  if (keyInfo?.isGateway) return "gateway";
+  if (config.apiKey) return "gateway";
+  try {
+    const parsed = new URL(config.baseUrl);
+    if (
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1") &&
+      (parsed.port === "8377" || parsed.port === "")
+    ) {
+      return "buyer_direct";
+    }
+    if (parsed.port === "8379") {
+      return "gateway";
+    }
+  } catch {
+    // ignore
+  }
+  return "buyer_direct";
+}
+
 export async function fetchAntseedModelById(
   config: AntseedConnectionConfig,
   modelId: string,
@@ -327,6 +403,9 @@ export async function streamChatCompletion(
   }
   if (typeof request.temperature === "number" && Number.isFinite(request.temperature)) {
     body.temperature = request.temperature;
+  }
+  if (typeof request.maxTokens === "number" && Number.isFinite(request.maxTokens) && request.maxTokens > 0) {
+    body.max_tokens = Math.trunc(request.maxTokens);
   }
 
   const response = await fetch(`${config.baseUrl}/v1/chat/completions`, {

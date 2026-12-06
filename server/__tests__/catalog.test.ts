@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_ANTSEED_SETTINGS } from "../../shared/settings";
 import type { AntseedModelEntry } from "../antseed-client";
-import { buildCatalog, buildSessionControls, estimateTurnCostUsd } from "../catalog";
+import {
+  buildCatalog,
+  buildSessionControls,
+  estimateTurnCostUsd,
+  lowerMedian,
+  resolveEffectiveTokenLimits,
+} from "../catalog";
 
 const SAMPLE_MODELS: AntseedModelEntry[] = [
   {
@@ -115,5 +121,61 @@ describe("buildCatalog", () => {
     const cost = estimateTurnCostUsd(summary, "peer-a", 1_000_000, 500_000, 500_000);
     // 0.5M uncached * $2 + 0.5M cached * $0.2 + 0.5M out * $8 = $1 + $0.1 + $4 = $5.1
     expect(cost).toBeCloseTo(5.1, 6);
+  });
+
+  it("computes lower-median context/output limits and clamps configured max_tokens safely", () => {
+    expect(lowerMedian([16384, 128000, 32768, 65536])).toBe(32768);
+    expect(lowerMedian([16384, 128000])).toBe(16384);
+
+    const built = buildCatalog(
+      [
+        {
+          id: "multi-peer-model",
+          name: "Multi Peer Model",
+          type: "text",
+          supported_protocols: ["openai-chat-completions"],
+          peers: [
+            {
+              peerId: "peer-small",
+              health: { status: "healthy" },
+              capabilities: { contextWindow: 128000, maxOutputTokens: 16384 },
+            },
+            {
+              peerId: "peer-mid",
+              health: { status: "healthy" },
+              capabilities: { contextWindow: 200000, maxOutputTokens: 32768 },
+            },
+            {
+              peerId: "peer-huge",
+              health: { status: "healthy" },
+              capabilities: { contextWindow: 1000000, maxOutputTokens: 128000 },
+            },
+          ],
+        },
+      ],
+      DEFAULT_ANTSEED_SETTINGS,
+    );
+
+    const summary = built.summaries.get("multi-peer-model");
+    expect(summary?.contextWindow).toBe(200000);
+    expect(summary?.maxOutputTokens).toBe(32768);
+
+    // Auto (0): omits max_tokens, reports lower-median context window
+    expect(resolveEffectiveTokenLimits(summary, "auto", 0)).toEqual({
+      contextWindow: 200000,
+      maxTokens: undefined,
+    });
+
+    // Configured cap higher than lower-median gets clamped to lower-median
+    expect(resolveEffectiveTokenLimits(summary, "auto", 65536)).toEqual({
+      contextWindow: 200000,
+      maxTokens: 32768,
+    });
+
+    // Pinned peer uses that exact peer's contextWindow and clamps maxTokens to it
+    expect(resolveEffectiveTokenLimits(summary, "peer-small", 32768)).toEqual({
+      contextWindow: 128000,
+      maxTokens: 16384,
+    });
   });
 });

@@ -36,16 +36,27 @@ paseo provider diagnostic antseed
 
 ## Configuration
 
-By default, `paseo-antseed` connects to a local Antseed buyer at `http://127.0.0.1:8377` with no API key required.
+### Recommended: Route via Antseed Gateway (`:8379`)
 
-To customize the endpoint (for example, to connect to an Antseed gateway or a remote host), open **Settings → Plugins → Antseed** in Paseo:
+To enforce Gateway routing policies (max USD/1M, allowed/blocked peers, budgets) and record all Paseo requests in the Antseed Console:
 
-- **Antseed endpoint URL**: Default `http://127.0.0.1:8377` (also accepts `http://127.0.0.1:8379` or HTTPS gateway URLs)
-- **Gateway API key**: Optional Bearer token (you can also pass `ANTSEED_API_KEY` or `ANTSEED_BASE_URL` via daemon environment or `agents.providers.antseed.env` in `~/.paseo/config.json`)
+1. Create a dedicated API key (e.g. `paseo`) in your Antseed Gateway Console (**Keys**).
+2. Open **Settings → Plugins → Antseed** in Paseo and set:
+   - **Antseed endpoint URL**: `http://127.0.0.1:8379` (or your HTTPS Gateway URL)
+   - **Gateway API key**: your `paseo` API key (or set `ANTSEED_API_KEY` on the daemon host)
+3. Click **Test** to confirm `Gateway reachable` with your key and workspace name.
+
+### Local Buyer Direct (`:8377`, zero-config fallback)
+
+By default, `paseo-antseed` connects to `http://127.0.0.1:8377` with no API key required. Note that direct Buyer traffic applies only Buyer-level limits (`buyer.maxPricing`) and bypasses Gateway routing policies and Gateway Console logs.
+
+### Additional Settings
+
 - **Default model**: Optional preferred model ID (e.g. `claude-opus-5.5`, `gpt-6.1-sol`)
 - **Only show healthy models**: Filter out models without healthy peers
 - **Sort models by**: Peer availability & reputation, lowest price, or model name
-- **Test connection**: Live probe against `/v1/models` with model count and latency
+- **Max output tokens**: `Auto (seller default)` leaves `max_tokens` unset so lower-cap peers do not reject auto-routed requests; fixed caps are automatically clamped to the pinned peer or lower-median `maxOutputTokens`. Context windows are computed using the lower median across healthy peers (matching `opencode-antseed`).
+- **Test connection**: Live probe against `/v1/models` and `/v1/key` showing Gateway vs Direct Buyer mode, model count, and latency
 
 ## Troubleshooting
 
