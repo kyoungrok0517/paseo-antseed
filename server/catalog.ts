@@ -17,6 +17,27 @@ export const REASONING_THINKING_OPTIONS: readonly ProviderThinkingOption[] = [
   { id: "max", label: "Max", description: "Maximum reasoning effort supported by the model" },
 ];
 
+export const MANDATORY_REASONING_THINKING_OPTIONS: readonly ProviderThinkingOption[] =
+  REASONING_THINKING_OPTIONS.filter((opt) => opt.id !== "none");
+
+const MANDATORY_REASONING_PREFIXES = ["gemini-4-"] as const;
+
+export function isMandatoryReasoningModel(modelId: string | undefined): boolean {
+  const bare = (modelId ?? "").trim().toLowerCase().split("/").pop() ?? "";
+  return bare.length > 0 && MANDATORY_REASONING_PREFIXES.some((prefix) => bare.startsWith(prefix));
+}
+
+export function thinkingOptionsForModel(
+  modelId: string | undefined,
+  supportsReasoning: boolean | undefined,
+): ProviderThinkingOption[] {
+  if (supportsReasoning === false) return [];
+  if (isMandatoryReasoningModel(modelId)) {
+    return [...MANDATORY_REASONING_THINKING_OPTIONS];
+  }
+  return [...REASONING_THINKING_OPTIONS];
+}
+
 export const TEMPERATURE_CHOICES = [
   { value: "default", label: "Default", description: "Let the model choose" },
   { value: "0", label: "0.0 (Deterministic)" },
@@ -29,9 +50,9 @@ export interface ModelSummary {
   entry: AntseedModelEntry;
   healthyPeers: AntseedPeerOffer[];
   allPeers: AntseedPeerOffer[];
-  supportsReasoning: boolean;
-  supportsImage: boolean;
-  supportsTools: boolean;
+  supportsReasoning: boolean | undefined;
+  supportsImage: boolean | undefined;
+  supportsTools: boolean | undefined;
   contextWindow?: number;
   maxOutputTokens?: number;
   lowestInputUsdPerMillion?: number;
@@ -48,6 +69,26 @@ export interface BuiltCatalog {
   healthyTextModels: number;
 }
 
+const CHAT_TYPES = new Set(["text", "chat", "llm"]);
+const NON_CHAT_TYPES = new Set([
+  "image",
+  "image-generation",
+  "image_generation",
+  "video",
+  "video-generation",
+  "video_generation",
+  "audio",
+  "speech",
+  "tts",
+  "stt",
+  "asr",
+  "embedding",
+  "embeddings",
+  "decision",
+  "rerank",
+  "moderation",
+]);
+
 export function normalizeModelLookupKey(id: string): string {
   return id.trim().toLowerCase().replace(/[._]/g, "-");
 }
@@ -62,15 +103,57 @@ export function findModelSummary(
   const lower = modelId.trim().toLowerCase();
   const byExactLower = catalog.aliasIndex.get(lower);
   if (byExactLower) return byExactLower;
-  return catalog.aliasIndex.get(normalizeModelLookupKey(modelId));
+  const byNormalized = catalog.aliasIndex.get(normalizeModelLookupKey(modelId));
+  if (byNormalized) return byNormalized;
+  const bare = lower.includes("/") ? lower.split("/").pop()! : undefined;
+  if (bare) {
+    return catalog.aliasIndex.get(bare) ?? catalog.aliasIndex.get(normalizeModelLookupKey(bare));
+  }
+  return undefined;
+}
+
+function isPeerChatCompatible(peer: AntseedPeerOffer): boolean {
+  const peerType = peer.type?.trim().toLowerCase();
+  if (peerType && (NON_CHAT_TYPES.has(peerType) || !CHAT_TYPES.has(peerType))) {
+    return false;
+  }
+  const protos: string[] = [];
+  if (typeof peer.protocol === "string" && peer.protocol.trim()) {
+    protos.push(peer.protocol.trim().toLowerCase());
+  }
+  if (Array.isArray(peer.protocols)) {
+    for (const p of peer.protocols) {
+      if (typeof p === "string" && p.trim()) protos.push(p.trim().toLowerCase());
+    }
+  }
+  if (protos.length > 0 && !protos.includes("openai-chat-completions")) {
+    return false;
+  }
+  return true;
 }
 
 export function isChatCapableModel(entry: AntseedModelEntry): boolean {
-  if (entry.type && entry.type !== "text") {
+  const normalizedType = entry.type?.trim().toLowerCase();
+  if (normalizedType && (NON_CHAT_TYPES.has(normalizedType) || !CHAT_TYPES.has(normalizedType))) {
     return false;
   }
   if (Array.isArray(entry.supported_protocols) && entry.supported_protocols.length > 0) {
-    return entry.supported_protocols.includes("openai-chat-completions");
+    const protos = entry.supported_protocols.map((p) => String(p).trim().toLowerCase());
+    if (!protos.includes("openai-chat-completions")) {
+      return false;
+    }
+  }
+  const outputs = entry.architecture?.output_modalities;
+  if (Array.isArray(outputs) && outputs.length > 0) {
+    const outLower = outputs.map((m) => String(m).trim().toLowerCase());
+    if (!outLower.includes("text") && !outLower.includes("chat")) {
+      return false;
+    }
+  }
+  if (Array.isArray(entry.peers) && entry.peers.length > 0) {
+    if (!entry.peers.some(isPeerChatCompatible)) {
+      return false;
+    }
   }
   return true;
 }
@@ -92,6 +175,12 @@ export function lowerMedian(values: readonly (number | undefined)[]): number | u
   return Math.trunc(positive[Math.floor((positive.length - 1) / 2)]!);
 }
 
+function positiveInt(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.trunc(value)
+    : undefined;
+}
+
 export function resolveEffectiveTokenLimits(
   summary: ModelSummary | undefined,
   pinnedPeerId: string | undefined,
@@ -103,24 +192,35 @@ export function resolveEffectiveTokenLimits(
       : undefined;
 
   const contextWindow =
-    pinnedPeer?.capabilities?.contextWindow ?? summary?.contextWindow;
+    positiveInt(pinnedPeer?.capabilities?.contextWindow) ?? positiveInt(summary?.contextWindow);
 
   const peerOrModelMaxOut =
-    pinnedPeer?.capabilities?.maxOutputTokens ?? summary?.maxOutputTokens;
+    positiveInt(pinnedPeer?.capabilities?.maxOutputTokens) ?? positiveInt(summary?.maxOutputTokens);
 
   let maxTokens: number | undefined;
-  if (configuredMaxOutputTokens > 0) {
+  if (Number.isFinite(configuredMaxOutputTokens) && configuredMaxOutputTokens > 0) {
     maxTokens =
       peerOrModelMaxOut !== undefined
-        ? Math.min(Math.trunc(configuredMaxOutputTokens), Math.trunc(peerOrModelMaxOut))
+        ? Math.min(Math.trunc(configuredMaxOutputTokens), peerOrModelMaxOut)
         : Math.trunc(configuredMaxOutputTokens);
   }
 
   return { contextWindow, maxTokens };
 }
 
+function resolveTriStateCapability(
+  entryVal: boolean | undefined,
+  peerVals: readonly (boolean | undefined)[],
+): boolean | undefined {
+  if (typeof entryVal === "boolean") return entryVal;
+  const known = peerVals.filter((v): v is boolean => typeof v === "boolean");
+  if (known.length === 0) return undefined;
+  return known.filter(Boolean).length * 2 >= known.length;
+}
+
 export function summarizeModel(entry: AntseedModelEntry): ModelSummary {
-  const allPeers = Array.isArray(entry.peers) ? entry.peers : [];
+  const rawPeers = Array.isArray(entry.peers) ? entry.peers : [];
+  const allPeers = rawPeers.filter(isPeerChatCompatible);
   const healthyPeers = allPeers
     .filter(isPeerHealthy)
     .sort((a, b) => {
@@ -131,35 +231,37 @@ export function summarizeModel(entry: AntseedModelEntry): ModelSummary {
 
   const referencePeers = healthyPeers.length > 0 ? healthyPeers : allPeers;
 
-  const supportsReasoning =
-    entry.capabilities?.reasoning === true ||
-    referencePeers.some((p) => p.capabilities?.reasoning === true);
+  const supportsReasoning = resolveTriStateCapability(
+    entry.capabilities?.reasoning,
+    referencePeers.map((p) => p.capabilities?.reasoning),
+  );
 
-  const supportsImage =
-    entry.architecture?.input_modalities?.includes("image") === true ||
-    referencePeers.some((p) => p.capabilities?.inputs?.includes("image") === true);
+  const entryHasImage = Array.isArray(entry.architecture?.input_modalities)
+    ? entry.architecture!.input_modalities.map((m) => m.toLowerCase()).includes("image")
+    : undefined;
+  const supportsImage = resolveTriStateCapability(
+    entryHasImage,
+    referencePeers.map((p) =>
+      Array.isArray(p.capabilities?.inputs)
+        ? p.capabilities!.inputs.map((m) => m.toLowerCase()).includes("image")
+        : undefined,
+    ),
+  );
 
-  const supportsTools =
-    entry.capabilities?.tool_use === true ||
-    referencePeers.some((p) => p.capabilities?.toolUse === true);
+  const supportsTools = resolveTriStateCapability(
+    entry.capabilities?.tool_use,
+    referencePeers.map((p) => p.capabilities?.toolUse),
+  );
 
-  // Use lower median across healthy peers (aligned with opencode-antseed) so a single outlier
-  // peer does not inflate the reported context window or output ceiling.
   const peerContextMedian = lowerMedian(referencePeers.map((p) => p.capabilities?.contextWindow));
-  const entryContext =
-    typeof entry.context_length === "number" && entry.context_length > 0
-      ? Math.trunc(entry.context_length)
-      : undefined;
+  const entryContext = positiveInt(entry.context_length);
   const contextWindow =
     peerContextMedian !== undefined && entryContext !== undefined
       ? Math.min(peerContextMedian, entryContext)
       : (peerContextMedian ?? entryContext);
 
   const peerMaxOutputMedian = lowerMedian(referencePeers.map((p) => p.capabilities?.maxOutputTokens));
-  const entryMaxOutput =
-    typeof entry.max_output_tokens === "number" && entry.max_output_tokens > 0
-      ? Math.trunc(entry.max_output_tokens)
-      : undefined;
+  const entryMaxOutput = positiveInt(entry.max_output_tokens);
   const maxOutputTokens =
     peerMaxOutputMedian !== undefined && entryMaxOutput !== undefined
       ? Math.min(peerMaxOutputMedian, entryMaxOutput)
@@ -172,12 +274,23 @@ export function summarizeModel(entry: AntseedModelEntry): ModelSummary {
   for (const peer of referencePeers) {
     const rep = peerReputation(peer);
     if (rep > bestReputation) bestReputation = rep;
-    if (typeof peer.inputUsdPerMillion === "number") {
-      if (lowestInputUsdPerMillion === undefined || peer.inputUsdPerMillion < lowestInputUsdPerMillion) {
-        lowestInputUsdPerMillion = peer.inputUsdPerMillion;
-        if (typeof peer.outputUsdPerMillion === "number") {
-          lowestOutputUsdPerMillion = peer.outputUsdPerMillion;
-        }
+    const inPrice =
+      typeof peer.inputUsdPerMillion === "number" &&
+      Number.isFinite(peer.inputUsdPerMillion) &&
+      peer.inputUsdPerMillion >= 0
+        ? peer.inputUsdPerMillion
+        : undefined;
+    const outPrice =
+      typeof peer.outputUsdPerMillion === "number" &&
+      Number.isFinite(peer.outputUsdPerMillion) &&
+      peer.outputUsdPerMillion >= 0
+        ? peer.outputUsdPerMillion
+        : undefined;
+
+    if (inPrice !== undefined) {
+      if (lowestInputUsdPerMillion === undefined || inPrice < lowestInputUsdPerMillion) {
+        lowestInputUsdPerMillion = inPrice;
+        lowestOutputUsdPerMillion = outPrice;
       }
     }
   }
@@ -242,20 +355,28 @@ export function indexModelSummary(
   aliasIndex: Map<string, ModelSummary>,
   summary: ModelSummary,
 ): void {
-  const keys = new Set<string>([
-    summary.entry.id.trim().toLowerCase(),
-    normalizeModelLookupKey(summary.entry.id),
-  ]);
+  const addKeyVariants = (raw: string, keys: Set<string>) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const low = trimmed.toLowerCase();
+    keys.add(low);
+    keys.add(normalizeModelLookupKey(trimmed));
+    if (low.includes("/")) {
+      const bare = low.split("/").pop()!;
+      if (bare) {
+        keys.add(bare);
+        keys.add(normalizeModelLookupKey(bare));
+      }
+    }
+  };
+
+  const keys = new Set<string>();
+  addKeyVariants(summary.entry.id, keys);
   for (const alias of summary.entry.aliases ?? []) {
-    if (typeof alias !== "string" || !alias.trim()) continue;
-    keys.add(alias.trim().toLowerCase());
-    keys.add(normalizeModelLookupKey(alias));
+    if (typeof alias === "string") addKeyVariants(alias, keys);
   }
   for (const peer of summary.allPeers) {
-    if (peer.serviceId?.trim()) {
-      keys.add(peer.serviceId.trim().toLowerCase());
-      keys.add(normalizeModelLookupKey(peer.serviceId));
-    }
+    if (peer.serviceId?.trim()) addKeyVariants(peer.serviceId, keys);
   }
   for (const key of keys) {
     if (!aliasIndex.has(key)) {
@@ -303,7 +424,6 @@ export function buildCatalog(
     summaries.set(summary.entry.id, summary);
     indexModelSummary(aliasIndex, summary);
   }
-  // Also index unhealthy summaries as lookup fallback if a session already chose one.
   for (const summary of allSummaries) {
     if (!summaries.has(summary.entry.id)) {
       indexModelSummary(aliasIndex, summary);
@@ -322,6 +442,10 @@ export function buildCatalog(
         ? summary.entry.aliases.filter((alias) => alias !== summary.entry.id)
         : undefined;
     const description = formatModelDescription(summary);
+    const thinkingOptions =
+      summary.supportsReasoning === true
+        ? thinkingOptionsForModel(summary.entry.id, true)
+        : undefined;
     return {
       id: summary.entry.id,
       label: summary.entry.name?.trim() || humanizeModelId(summary.entry.id),
@@ -329,9 +453,9 @@ export function buildCatalog(
       ...(description ? { description } : {}),
       ...(summary.entry.id === defaultModel ? { isDefault: true } : {}),
       ...(summary.contextWindow ? { contextWindowMaxTokens: summary.contextWindow } : {}),
-      ...(summary.supportsReasoning
+      ...(thinkingOptions && thinkingOptions.length > 0
         ? {
-            thinkingOptions: [...REASONING_THINKING_OPTIONS],
+            thinkingOptions,
             defaultThinkingOptionId: "default",
           }
         : {}),
@@ -375,6 +499,7 @@ export function buildSessionControls(summary: ModelSummary | undefined): Provide
         : undefined;
     const rep = peerReputation(peer);
     const descParts: string[] = [];
+    if (peer.provider?.trim()) descParts.push(peer.provider.trim());
     if (price) descParts.push(`${price} per 1M`);
     if (rep > 0) descParts.push(`rep ${rep.toFixed(0)}`);
     descParts.push(shortId);
@@ -425,13 +550,21 @@ export function estimateTurnCostUsd(
 
   const inputPrice = peer.inputUsdPerMillion;
   const outputPrice = peer.outputUsdPerMillion;
-  if (typeof inputPrice !== "number" || typeof outputPrice !== "number") {
+  if (
+    typeof inputPrice !== "number" ||
+    !Number.isFinite(inputPrice) ||
+    typeof outputPrice !== "number" ||
+    !Number.isFinite(outputPrice)
+  ) {
     return undefined;
   }
 
   const cached = Math.min(cachedInputTokens ?? 0, promptTokens ?? 0);
   const uncachedInput = Math.max(0, (promptTokens ?? 0) - cached);
-  const cachedPrice = typeof peer.cachedInputUsdPerMillion === "number" ? peer.cachedInputUsdPerMillion : inputPrice;
+  const cachedPrice =
+    typeof peer.cachedInputUsdPerMillion === "number" && Number.isFinite(peer.cachedInputUsdPerMillion)
+      ? peer.cachedInputUsdPerMillion
+      : inputPrice;
 
   const cost =
     (uncachedInput / 1_000_000) * inputPrice +

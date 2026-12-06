@@ -3,7 +3,7 @@ import type {
   ProviderMode,
   ProviderToolCallDetail,
 } from "@getpaseo/plugin/server/provider";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { OpenAiToolDefinition } from "./antseed-client";
 
@@ -56,16 +56,18 @@ const READ_ONLY_TOOL_NAMES = new Set(["read_file", "list_dir", "search_files", "
 const EDIT_TOOL_NAMES = new Set(["write_file", "edit_file"]);
 const SHELL_TOOL_NAMES = new Set(["run_command"]);
 
+const SENSITIVE_ENV_KEYS = new Set(["ANTSEED_API_KEY", "ANTSEED_GATEWAY_KEY"]);
+
 const ALL_TOOLS: readonly OpenAiToolDefinition[] = [
   {
     type: "function",
     function: {
       name: "read_file",
-      description: "Read the text contents of a file in the workspace.",
+      description: "Read the text contents of a file inside the workspace.",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "Absolute path or path relative to workspace root" },
+          path: { type: "string", description: "Path inside the workspace (relative or absolute)" },
           offset: { type: "number", description: "1-based starting line number (optional)" },
           limit: { type: "number", description: "Maximum number of lines to read (default 200, max 400)" },
         },
@@ -81,7 +83,7 @@ const ALL_TOOLS: readonly OpenAiToolDefinition[] = [
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "Directory path (defaults to workspace root)" },
+          path: { type: "string", description: "Directory path inside workspace (defaults to workspace root)" },
         },
       },
     },
@@ -95,7 +97,7 @@ const ALL_TOOLS: readonly OpenAiToolDefinition[] = [
         type: "object",
         properties: {
           pattern: { type: "string", description: "Glob (e.g. '*.ts') or substring to match file paths" },
-          path: { type: "string", description: "Optional starting subdirectory" },
+          path: { type: "string", description: "Optional starting subdirectory inside workspace" },
         },
         required: ["pattern"],
       },
@@ -110,7 +112,7 @@ const ALL_TOOLS: readonly OpenAiToolDefinition[] = [
         type: "object",
         properties: {
           query: { type: "string", description: "Text or regular expression to search for" },
-          path: { type: "string", description: "Optional starting file or subdirectory" },
+          path: { type: "string", description: "Optional starting file or subdirectory inside workspace" },
           case_sensitive: { type: "boolean", description: "Whether the search is case-sensitive (default false)" },
         },
         required: ["query"],
@@ -121,11 +123,11 @@ const ALL_TOOLS: readonly OpenAiToolDefinition[] = [
     type: "function",
     function: {
       name: "write_file",
-      description: "Create or overwrite a file with the specified UTF-8 text content.",
+      description: "Create or overwrite a file inside the workspace with the specified UTF-8 text content.",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "File path (relative to workspace root or absolute)" },
+          path: { type: "string", description: "File path inside the workspace" },
           content: { type: "string", description: "Full file content to write" },
         },
         required: ["path", "content"],
@@ -136,11 +138,11 @@ const ALL_TOOLS: readonly OpenAiToolDefinition[] = [
     type: "function",
     function: {
       name: "edit_file",
-      description: "Replace an exact string occurrence inside an existing file.",
+      description: "Replace an exact string occurrence inside an existing workspace file.",
       parameters: {
         type: "object",
         properties: {
-          path: { type: "string", description: "File path (relative to workspace root or absolute)" },
+          path: { type: "string", description: "File path inside the workspace" },
           old_string: { type: "string", description: "Exact text to replace" },
           new_string: { type: "string", description: "Replacement text" },
           replace_all: { type: "boolean", description: "Replace all occurrences instead of requiring a unique match" },
@@ -158,7 +160,7 @@ const ALL_TOOLS: readonly OpenAiToolDefinition[] = [
         type: "object",
         properties: {
           command: { type: "string", description: "Shell command to run" },
-          cwd: { type: "string", description: "Working directory (defaults to workspace root)" },
+          cwd: { type: "string", description: "Working directory inside workspace (defaults to workspace root)" },
           timeout_ms: { type: "number", description: "Timeout in milliseconds (default 30000, max 120000)" },
         },
         required: ["command"],
@@ -200,22 +202,87 @@ export function isToolAllowedInMode(mode: AntseedModeId, toolName: string): bool
   );
 }
 
-export function parseToolArguments(raw: string): Record<string, unknown> {
-  if (!raw.trim()) return {};
+export type ParsedToolArguments =
+  | { ok: true; args: Record<string, unknown> }
+  | { ok: false; error: string };
+
+export function parseToolArgumentsStrict(raw: string): ParsedToolArguments {
+  if (!raw.trim()) return { ok: true, args: {} };
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: "Tool arguments must be a JSON object" };
+    }
+    return { ok: true, args: parsed as Record<string, unknown> };
+  } catch (error) {
+    return {
+      ok: false,
+      error: `Invalid JSON tool arguments: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
-function resolveWorkspacePath(cwd: string, inputPath: string | undefined): string {
-  const base = cwd || process.cwd();
+export function parseToolArguments(raw: string): Record<string, unknown> {
+  const parsed = parseToolArgumentsStrict(raw);
+  return parsed.ok ? parsed.args : {};
+}
+
+function isPathWithinRoot(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function resolveDisplayPath(cwd: string, inputPath: string | undefined): string {
+  const base = path.resolve(cwd || process.cwd());
   if (!inputPath || !inputPath.trim()) return base;
-  return path.isAbsolute(inputPath) ? path.normalize(inputPath) : path.resolve(base, inputPath);
+  return path.isAbsolute(inputPath) ? path.resolve(inputPath) : path.resolve(base, inputPath);
+}
+
+async function resolveClosestExistingRealpath(targetPath: string): Promise<string> {
+  let current = path.resolve(targetPath);
+  const trailing: string[] = [];
+  while (true) {
+    try {
+      const real = await realpath(current);
+      return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return path.resolve(targetPath);
+      }
+      trailing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Resolve a tool path strictly confined within the session workspace (`realpath`-verified
+ * so neither `..` traversal nor symlinks inside the workspace can escape).
+ */
+export async function resolveWorkspacePathStrict(
+  cwd: string,
+  inputPath: string | undefined,
+): Promise<string> {
+  const rawBase = path.resolve(cwd || process.cwd());
+  const realBase = await realpath(rawBase).catch(() => rawBase);
+  const candidate =
+    !inputPath || !inputPath.trim()
+      ? rawBase
+      : path.isAbsolute(inputPath)
+        ? path.resolve(inputPath)
+        : path.resolve(rawBase, inputPath);
+
+  if (!isPathWithinRoot(rawBase, candidate) && !isPathWithinRoot(realBase, candidate)) {
+    throw new Error(`Path escapes workspace root: ${inputPath ?? candidate}`);
+  }
+
+  const resolvedReal = await resolveClosestExistingRealpath(candidate);
+  if (!isPathWithinRoot(realBase, resolvedReal)) {
+    throw new Error(`Path escapes workspace root via symlink: ${inputPath ?? candidate}`);
+  }
+
+  return resolvedReal;
 }
 
 export function buildRunningToolDetail(
@@ -227,20 +294,20 @@ export function buildRunningToolDetail(
     case "read_file":
       return {
         type: "read",
-        filePath: resolveWorkspacePath(cwd, typeof args.path === "string" ? args.path : ""),
-        ...(typeof args.offset === "number" ? { offset: args.offset } : {}),
-        ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+        filePath: resolveDisplayPath(cwd, typeof args.path === "string" ? args.path : ""),
+        ...(typeof args.offset === "number" && Number.isFinite(args.offset) ? { offset: args.offset } : {}),
+        ...(typeof args.limit === "number" && Number.isFinite(args.limit) ? { limit: args.limit } : {}),
       };
     case "write_file":
       return {
         type: "write",
-        filePath: resolveWorkspacePath(cwd, typeof args.path === "string" ? args.path : ""),
+        filePath: resolveDisplayPath(cwd, typeof args.path === "string" ? args.path : ""),
         ...(typeof args.content === "string" ? { content: args.content } : {}),
       };
     case "edit_file":
       return {
         type: "edit",
-        filePath: resolveWorkspacePath(cwd, typeof args.path === "string" ? args.path : ""),
+        filePath: resolveDisplayPath(cwd, typeof args.path === "string" ? args.path : ""),
         ...(typeof args.old_string === "string" ? { oldString: args.old_string } : {}),
         ...(typeof args.new_string === "string" ? { newString: args.new_string } : {}),
       };
@@ -266,7 +333,7 @@ export function buildRunningToolDetail(
       return {
         type: "shell",
         command: typeof args.command === "string" ? args.command : "",
-        cwd: resolveWorkspacePath(cwd, typeof args.cwd === "string" ? args.cwd : undefined),
+        cwd: resolveDisplayPath(cwd, typeof args.cwd === "string" ? args.cwd : undefined),
       };
     default:
       return { type: "unknown", input: args as Record<string, never>, output: null };
@@ -282,16 +349,20 @@ export interface ToolExecutionResult {
 
 const IGNORED_DIRS = new Set([".git", "node_modules", ".next", "dist", "build", ".venv", "__pycache__"]);
 const MAX_READ_BYTES = 64 * 1024;
+const MAX_READ_FILE_SIZE = 2 * 1024 * 1024;
+const MAX_GREP_PATTERN_LENGTH = 256;
 const MAX_COMMAND_OUTPUT = 32 * 1024;
 
 function globToRegex(pattern: string): RegExp {
-  const escaped = pattern
+  const normalized = pattern.replace(/\\/g, "/");
+  const escaped = normalized
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
     .replace(/\*\*/g, "___GLOBSTAR___")
     .replace(/\*/g, "[^/]*")
     .replace(/\?/g, "[^/]")
     .replace(/___GLOBSTAR___/g, ".*");
-  return new RegExp(escaped, "i");
+  const prefix = normalized.includes("/") ? "^" : "(?:^|/)";
+  return new RegExp(`${prefix}${escaped}$`, "i");
 }
 
 async function walkFiles(
@@ -315,6 +386,7 @@ async function walkFiles(
       if (results.length >= maxFiles) break;
       if (IGNORED_DIRS.has(entry.name)) continue;
       const full = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         queue.push(full);
       } else if (entry.isFile()) {
@@ -323,6 +395,15 @@ async function walkFiles(
     }
   }
   return results;
+}
+
+function buildSanitizedCommandEnv(env: Readonly<Record<string, string>>): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const [key, val] of Object.entries({ ...process.env, ...env })) {
+    if (val === undefined || SENSITIVE_ENV_KEYS.has(key)) continue;
+    merged[key] = val;
+  }
+  return merged;
 }
 
 export async function executeWorkspaceTool(
@@ -337,14 +418,31 @@ export async function executeWorkspaceTool(
       case "read_file": {
         const rawPath = typeof args.path === "string" ? args.path : "";
         if (!rawPath) throw new Error("Missing required argument: path");
-        const filePath = resolveWorkspacePath(cwd, rawPath);
+        const filePath = await resolveWorkspacePathStrict(cwd, rawPath);
+        const info = await stat(filePath);
+        if (info.isDirectory()) {
+          throw new Error(`Path is a directory, not a file: ${rawPath}`);
+        }
+        if (info.size > MAX_READ_FILE_SIZE) {
+          throw new Error(
+            `File is too large to read (${info.size} bytes; max ${MAX_READ_FILE_SIZE} bytes). Use grep_files or run_command instead.`,
+          );
+        }
         const raw = await readFile(filePath, "utf8");
+        if (raw.includes("\0")) {
+          throw new Error(`Refusing to read binary file: ${rawPath}`);
+        }
         const allLines = raw.split(/\r?\n/);
-        const offset = Math.max(1, typeof args.offset === "number" ? Math.floor(args.offset) : 1);
-        const limit = Math.min(
-          400,
-          Math.max(1, typeof args.limit === "number" ? Math.floor(args.limit) : 200),
-        );
+        const rawOffset =
+          typeof args.offset === "number" && Number.isFinite(args.offset)
+            ? Math.floor(args.offset)
+            : 1;
+        const rawLimit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.floor(args.limit)
+            : 200;
+        const offset = Math.max(1, rawOffset);
+        const limit = Math.min(400, Math.max(1, rawLimit));
         const slice = allLines.slice(offset - 1, offset - 1 + limit);
         let content = slice.map((line, idx) => `${offset + idx}: ${line}`).join("\n");
         if (content.length > MAX_READ_BYTES) {
@@ -359,7 +457,10 @@ export async function executeWorkspaceTool(
       }
 
       case "list_dir": {
-        const dirPath = resolveWorkspacePath(cwd, typeof args.path === "string" ? args.path : undefined);
+        const dirPath = await resolveWorkspacePathStrict(
+          cwd,
+          typeof args.path === "string" ? args.path : undefined,
+        );
         const entries = await readdir(dirPath, { withFileTypes: true });
         entries.sort((a, b) => a.name.localeCompare(b.name));
         const limited = entries.slice(0, 200);
@@ -381,14 +482,17 @@ export async function executeWorkspaceTool(
       case "search_files": {
         const pattern = typeof args.pattern === "string" ? args.pattern.trim() : "";
         if (!pattern) throw new Error("Missing required argument: pattern");
-        const startDir = resolveWorkspacePath(cwd, typeof args.path === "string" ? args.path : undefined);
+        const startDir = await resolveWorkspacePathStrict(
+          cwd,
+          typeof args.path === "string" ? args.path : undefined,
+        );
         const startedAt = Date.now();
         const allFiles = await walkFiles(startDir, 4_000, signal);
         const matcher = /[*?]/.test(pattern) ? globToRegex(pattern) : null;
         const lowerPattern = pattern.toLowerCase();
         const matches: string[] = [];
         for (const full of allFiles) {
-          const rel = path.relative(startDir, full);
+          const rel = path.relative(startDir, full).replace(/\\/g, "/");
           const hit = matcher ? matcher.test(rel) : rel.toLowerCase().includes(lowerPattern);
           if (hit) {
             matches.push(rel);
@@ -413,15 +517,24 @@ export async function executeWorkspaceTool(
         const query = typeof args.query === "string" ? args.query : "";
         if (!query) throw new Error("Missing required argument: query");
         const caseSensitive = args.case_sensitive === true;
-        const startPath = resolveWorkspacePath(cwd, typeof args.path === "string" ? args.path : undefined);
+        const startPath = await resolveWorkspacePathStrict(
+          cwd,
+          typeof args.path === "string" ? args.path : undefined,
+        );
         const startedAt = Date.now();
 
         let regex: RegExp;
-        try {
-          regex = new RegExp(query, caseSensitive ? "g" : "gi");
-        } catch {
+        const looksComplex = query.length > MAX_GREP_PATTERN_LENGTH || /(\([^)]*[+*][^)]*\))[+*{]/.test(query);
+        if (looksComplex) {
           const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           regex = new RegExp(escaped, caseSensitive ? "g" : "gi");
+        } else {
+          try {
+            regex = new RegExp(query, caseSensitive ? "g" : "gi");
+          } catch {
+            const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            regex = new RegExp(escaped, caseSensitive ? "g" : "gi");
+          }
         }
 
         const st = await stat(startPath);
@@ -482,7 +595,7 @@ export async function executeWorkspaceTool(
         if (!rawPath || content === undefined) {
           throw new Error("Missing required arguments: path and content");
         }
-        const filePath = resolveWorkspacePath(cwd, rawPath);
+        const filePath = await resolveWorkspacePathStrict(cwd, rawPath);
         await mkdir(path.dirname(filePath), { recursive: true });
         await writeFile(filePath, content, "utf8");
         return {
@@ -503,7 +616,7 @@ export async function executeWorkspaceTool(
         if (oldString.length === 0) {
           throw new Error("old_string must not be empty");
         }
-        const filePath = resolveWorkspacePath(cwd, rawPath);
+        const filePath = await resolveWorkspacePathStrict(cwd, rawPath);
         const original = await readFile(filePath, "utf8");
         const occurrences = original.split(oldString).length - 1;
         if (occurrences === 0) {
@@ -516,7 +629,7 @@ export async function executeWorkspaceTool(
         }
         const updated = replaceAll
           ? original.split(oldString).join(newString)
-          : original.replace(oldString, newString);
+          : original.replace(oldString, () => newString);
         await writeFile(filePath, updated, "utf8");
         return {
           ok: true,
@@ -528,14 +641,15 @@ export async function executeWorkspaceTool(
       case "run_command": {
         const command = typeof args.command === "string" ? args.command : "";
         if (!command.trim()) throw new Error("Missing required argument: command");
-        const targetCwd = resolveWorkspacePath(
+        const targetCwd = await resolveWorkspacePathStrict(
           cwd,
           typeof args.cwd === "string" ? args.cwd : undefined,
         );
-        const timeoutMs = Math.min(
-          120_000,
-          Math.max(1_000, typeof args.timeout_ms === "number" ? args.timeout_ms : 30_000),
-        );
+        const rawTimeout =
+          typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
+            ? args.timeout_ms
+            : 30_000;
+        const timeoutMs = Math.min(120_000, Math.max(1_000, rawTimeout));
 
         const isWin = process.platform === "win32";
         const shellCmd = isWin ? "cmd.exe" : "/bin/bash";
@@ -543,16 +657,26 @@ export async function executeWorkspaceTool(
 
         const child = spawnProcess(shellCmd, shellArgs, {
           cwd: targetCwd,
-          env: { ...process.env, ...env } as Record<string, string>,
+          env: buildSanitizedCommandEnv(env),
           stdio: "pipe",
         });
         child.stdin?.end();
 
         let output = "";
+        let outputTruncated = false;
         const append = (chunk: Buffer | string) => {
-          if (output.length >= MAX_COMMAND_OUTPUT) return;
+          if (output.length >= MAX_COMMAND_OUTPUT) {
+            outputTruncated = true;
+            return;
+          }
           const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-          output += text.slice(0, MAX_COMMAND_OUTPUT - output.length);
+          const remaining = MAX_COMMAND_OUTPUT - output.length;
+          if (text.length > remaining) {
+            output += text.slice(0, remaining);
+            outputTruncated = true;
+          } else {
+            output += text;
+          }
         };
         child.stdout?.on("data", append);
         child.stderr?.on("data", append);
@@ -576,9 +700,11 @@ export async function executeWorkspaceTool(
           signal.removeEventListener("abort", onAbort);
         });
 
+        const truncatedSuffix = outputTruncated ? "\n... [output truncated at 32KB]" : "";
+        const bodyOut = `${output}${truncatedSuffix}`;
         const finalOutput = timedOut
-          ? `${output}\n[Timed out after ${timeoutMs}ms]`.trim()
-          : output || `(exited with code ${exitCode ?? "null"})`;
+          ? `${bodyOut}\n[Timed out after ${timeoutMs}ms]`.trim()
+          : bodyOut || `(exited with code ${exitCode ?? "null"})`;
         const ok = !timedOut && !signal.aborted && exitCode === 0;
 
         return {
@@ -591,7 +717,9 @@ export async function executeWorkspaceTool(
             output: finalOutput,
             exitCode,
           },
-          ...(ok ? {} : { errorMessage: timedOut ? `Timed out after ${timeoutMs}ms` : `Exited with code ${exitCode}` }),
+          ...(ok
+            ? {}
+            : { errorMessage: timedOut ? `Timed out after ${timeoutMs}ms` : `Exited with code ${exitCode}` }),
         };
       }
 

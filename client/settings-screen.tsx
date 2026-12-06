@@ -40,10 +40,24 @@ const MAX_OUTPUT_TOKEN_OPTIONS: readonly { label: string; value: string }[] = [
   { label: "65,536 tokens", value: "65536" },
 ];
 
-function isDirectBuyerDraft(values: AntseedSettings): boolean {
-  if (values.apiKey.trim().length > 0) return false;
+type DraftRoutingMode = "gateway_ok" | "gateway_missing_key" | "direct_buyer";
+
+function classifyDraftRouting(values: AntseedSettings): DraftRoutingMode {
+  const hasKey = values.apiKey.trim().length > 0;
   const trimmed = values.baseUrl.trim();
-  return trimmed === "" || /:8377(\/|$)/.test(trimmed);
+  const isBuyerPort = trimmed === "" || /:8377(\/|$)/.test(trimmed);
+  if (isBuyerPort && !hasKey) return "direct_buyer";
+  if (!hasKey) return "gateway_missing_key";
+  return "gateway_ok";
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
@@ -54,6 +68,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [draft, setDraft] = useState<AntseedSettings | null>(null);
   const [draftRevision, setDraftRevision] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [formEpoch, setFormEpoch] = useState(0);
   const [baseUrlError, setBaseUrlError] = useState<string | null>(null);
   const initializedRef = useRef(false);
 
@@ -65,6 +80,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       setDraftRevision(settings.revision);
       setDirty(false);
       setBaseUrlError(null);
+      setFormEpoch((e) => e + 1);
     }
   }, [settings, dirty, draftRevision]);
 
@@ -177,7 +193,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const current = draft ?? settings.values;
   const activeRevision = draftRevision ?? settings.revision;
-  const directBuyerWarning = isDirectBuyerDraft(current);
+  const routingMode = classifyDraftRouting(current);
 
   const updateDraft = <K extends keyof AntseedSettings>(key: K, value: AntseedSettings[K]) => {
     setDraft((prev) => ({ ...(prev ?? settings.values), [key]: value }));
@@ -189,7 +205,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const handleSave = async () => {
     const trimmedUrl = current.baseUrl.trim() || DEFAULT_ANTSEED_BASE_URL;
-    if (!/^https?:\/\/.+/i.test(trimmedUrl)) {
+    if (!isValidHttpUrl(trimmedUrl)) {
       setBaseUrlError("Enter a valid http:// or https:// URL");
       return;
     }
@@ -204,19 +220,24 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (ok) {
       setDraft(next);
       setDirty(false);
+      setFormEpoch((e) => e + 1);
       toast.show("Antseed settings saved", { variant: "success" });
     } else {
-      toast.error(settings.saveError ?? "Failed to save Antseed settings");
+      toast.error("Failed to save Antseed settings — check connection or reload settings");
     }
   };
 
   const handleImmediateUpdate = async (patch: Partial<AntseedSettings>, message: string) => {
+    const prev = current;
     const next: AntseedSettings = { ...current, ...patch };
     setDraft(next);
     if (!dirty) {
       const ok = await settings.save(next, settings.revision);
       if (ok) {
         toast.show(message, { variant: "success" });
+      } else {
+        setDraft(prev);
+        toast.error("Failed to save Antseed settings");
       }
     } else {
       setDirty(true);
@@ -234,6 +255,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <SettingsSection title="Connection">
         <SettingsCard>
           <SettingsInput
+            key={`baseUrl-${formEpoch}`}
             label="Antseed endpoint URL"
             hint="Recommended: Gateway http://127.0.0.1:8379 (enforces Gateway policies & Console logs). Local Buyer default is http://127.0.0.1:8377."
             placeholder="http://127.0.0.1:8379"
@@ -242,6 +264,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             onChangeText={(text) => updateDraft("baseUrl", text)}
           />
           <SettingsInput
+            key={`apiKey-${formEpoch}`}
             label="Gateway API key (recommended)"
             hint="Required for Antseed Gateway (:8379). Leave empty only for local Buyer (:8377). You can also set ANTSEED_API_KEY in daemon env."
             placeholder="antseed_..."
@@ -251,12 +274,14 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           />
           <SettingsRow label="Routing mode">
             <View>
-              <Text style={directBuyerWarning ? styles.warnText : styles.okText}>
-                {directBuyerWarning
-                  ? "Direct Buyer (:8377) — Gateway policies & Console stats bypassed"
-                  : "Antseed Gateway — Gateway policies, budgets & Console logs active"}
+              <Text style={routingMode === "gateway_ok" ? styles.okText : styles.warnText}>
+                {routingMode === "gateway_ok"
+                  ? "Antseed Gateway — Gateway policies, budgets & Console logs active"
+                  : routingMode === "gateway_missing_key"
+                    ? "Gateway API key empty — enter a key or configure ANTSEED_API_KEY in daemon env"
+                    : "Direct Buyer (:8377) — Gateway policies & Console stats bypassed"}
               </Text>
-              {directBuyerWarning ? (
+              {routingMode !== "gateway_ok" ? (
                 <Text style={styles.sampleModels}>
                   To enforce Gateway max $/1M limits and track usage in Console, create a Gateway API key and point to http://127.0.0.1:8379.
                 </Text>
@@ -338,8 +363,9 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       <SettingsSection title="Model catalog">
         <SettingsCard>
           <SettingsInput
+            key={`defaultModel-${formEpoch}`}
             label="Default model (optional)"
-            hint="Exact Antseed model ID (e.g. claude-opus-5.5, gpt-6.1-sol). Leave empty to auto-select."
+            hint="Exact Antseed model ID (e.g. claude-opus-5.5, gpt-6.2-sol). Leave empty to auto-select."
             placeholder="Auto-select top model"
             initialValue={current.defaultModel}
             onChangeText={(text) => updateDraft("defaultModel", text)}
@@ -383,6 +409,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             }}
           />
           <SettingsInput
+            key={`systemPrompt-${formEpoch}`}
             label="Default system prompt (optional)"
             hint="Prepended to Antseed chat sessions when set"
             placeholder="Optional instructions for every Antseed chat"
@@ -415,6 +442,7 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 if (ok) {
                   initializedRef.current = false;
                   setDirty(false);
+                  setFormEpoch((e) => e + 1);
                   toast.show("Antseed settings reset", { variant: "success" });
                 }
               });

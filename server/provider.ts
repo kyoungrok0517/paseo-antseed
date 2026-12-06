@@ -16,14 +16,15 @@ import {
   type ProviderSessionConfig,
   type ProviderUsage,
 } from "@getpaseo/plugin/server/provider";
-import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
 import {
   DEFAULT_ANTSEED_SETTINGS,
   type AntseedSettings,
   type antseedSettingsSchema,
 } from "../shared/settings";
 import {
+  AntseedHttpError,
   fetchAntseedModelById,
   fetchAntseedModels,
   inferConnectionMode,
@@ -31,8 +32,11 @@ import {
   resolveConnectionConfig,
   streamChatCompletion,
   type AntseedConnectionConfig,
+  type ChatCompletionRequest,
+  type ChatCompletionResult,
   type ChatContentPart,
   type ChatMessage,
+  type ChatStreamCallbacks,
 } from "./antseed-client";
 import {
   buildCatalog,
@@ -41,10 +45,12 @@ import {
   findModelSummary,
   formatUsdPerMillion,
   indexModelSummary,
+  isMandatoryReasoningModel,
   REASONING_THINKING_OPTIONS,
   resolveEffectiveTokenLimits,
   summarizeModel,
   TEMPERATURE_CHOICES,
+  thinkingOptionsForModel,
   type BuiltCatalog,
   type ModelSummary,
 } from "./catalog";
@@ -60,7 +66,7 @@ import {
   isAntseedModeId,
   isToolAllowedInMode,
   modeSystemInstruction,
-  parseToolArguments,
+  parseToolArgumentsStrict,
   requiresPermission,
   toolsForMode,
   type AntseedModeId,
@@ -83,6 +89,7 @@ const SUPPORTED_CAPABILITIES = [
 
 const DEFAULT_MODE: AntseedModeId = "ask";
 const MAX_TOOL_STEPS_PER_TURN = 25;
+const MAX_COMPAT_RETRIES = 4;
 
 const SESSION_COMMANDS: readonly ProviderCommand[] = [
   {
@@ -98,7 +105,9 @@ const SESSION_COMMANDS: readonly ProviderCommand[] = [
 ];
 
 const MAX_UPLOADED_TEXT_BYTES = 256 * 1024;
+const MAX_UPLOADED_IMAGE_BYTES = 10 * 1024 * 1024;
 const CATALOG_CACHE_TTL_MS = 30_000;
+const OPEN_CATALOG_TIMEOUT_MS = 8_000;
 
 interface ActiveSession {
   sessionId: string;
@@ -111,12 +120,29 @@ interface ActiveSession {
 
 interface ProviderDeps {
   getSettings(): Promise<AntseedSettings>;
+  subscribeSettings?(listener: () => void): () => void | Promise<void>;
   store: SessionStore;
 }
 
 export interface CreateAntseedProviderOptions {
   settings: PluginSettings<typeof antseedSettingsSchema>;
   store?: SessionStore;
+}
+
+function computeCatalogCacheKey(
+  conn: AntseedConnectionConfig,
+  currentSettings: AntseedSettings,
+): string {
+  const keyHash = conn.apiKey
+    ? createHash("sha256").update(conn.apiKey).digest("hex").slice(0, 12)
+    : "anon";
+  return [
+    conn.baseUrl,
+    keyHash,
+    currentSettings.onlyHealthyModels ? "1" : "0",
+    currentSettings.sortBy,
+    currentSettings.defaultModel,
+  ].join("|");
 }
 
 export function createAntseedProvider({
@@ -128,6 +154,11 @@ export function createAntseedProvider({
     return state.status === "ready" ? state.values : DEFAULT_ANTSEED_SETTINGS;
   };
 
+  const subscribeSettings = (listener: () => void) =>
+    settings.subscribe(() => {
+      listener();
+    });
+
   return {
     id: "antseed",
     label: "Antseed",
@@ -135,6 +166,16 @@ export function createAntseedProvider({
     icon: "icon.svg",
     docsUrl: "https://github.com/kyoungrok0517/paseo-antseed#troubleshooting",
     catalogRefresh: "background",
+
+    async getCatalogCacheKey({ launch }) {
+      try {
+        const currentSettings = await getSettings();
+        const conn = resolveConnectionConfig(currentSettings, launch?.env);
+        return computeCatalogCacheKey(conn, currentSettings);
+      } catch {
+        return undefined;
+      }
+    },
 
     async status({ launch }) {
       const currentSettings = await getSettings();
@@ -155,6 +196,14 @@ export function createAntseedProvider({
           fetchAntseedModels(conn, controller.signal),
           probeGatewayKeyInfo(conn, controller.signal),
         ]);
+        if (keyInfo.authStatus === "invalid") {
+          return {
+            available: false,
+            diagnostic:
+              keyInfo.authError ??
+              `Antseed Gateway at ${conn.baseUrl} rejected the configured API key. Update your API key in Settings → Plugins → Antseed.`,
+          };
+        }
         const built = buildCatalog(rawModels, currentSettings);
         const mode = inferConnectionMode(conn, keyInfo);
         const lines = [
@@ -189,7 +238,11 @@ export function createAntseedProvider({
         request.capabilities,
         SUPPORTED_CAPABILITIES,
       );
-      return createConnection(capabilities, request.launch?.env, { getSettings, store });
+      return createConnection(capabilities, request.launch?.env, {
+        getSettings,
+        subscribeSettings,
+        store,
+      });
     },
   };
 }
@@ -202,8 +255,12 @@ function createConnection(
   const listeners = new Set<(event: ProviderEvent) => void>();
   const sessions = new Map<string, ActiveSession>();
   const pendingRequests = new Map<string, AbortController>();
-  let cachedCatalog: { built: BuiltCatalog; fetchedAt: number; baseUrl: string } | null = null;
+  let cachedCatalog: { built: BuiltCatalog; fetchedAt: number; cacheKey: string } | null = null;
   let closed = false;
+
+  const unsubscribeSettings = deps.subscribeSettings?.(() => {
+    cachedCatalog = null;
+  });
 
   const emit = (event: ProviderEvent) => {
     if (closed) return;
@@ -219,11 +276,12 @@ function createConnection(
   ): Promise<BuiltCatalog> {
     const currentSettings = await deps.getSettings();
     const conn = resolveConnectionConfig(currentSettings, env ?? launchEnv);
+    const cacheKey = computeCatalogCacheKey(conn, currentSettings);
 
     if (
       !force &&
       cachedCatalog &&
-      cachedCatalog.baseUrl === conn.baseUrl &&
+      cachedCatalog.cacheKey === cacheKey &&
       Date.now() - cachedCatalog.fetchedAt < CATALOG_CACHE_TTL_MS
     ) {
       return cachedCatalog.built;
@@ -231,7 +289,7 @@ function createConnection(
 
     const rawModels = await fetchAntseedModels(conn, signal);
     const built = buildCatalog(rawModels, currentSettings);
-    cachedCatalog = { built, fetchedAt: Date.now(), baseUrl: conn.baseUrl };
+    cachedCatalog = { built, fetchedAt: Date.now(), cacheKey };
     return built;
   }
 
@@ -272,20 +330,26 @@ function createConnection(
     catalog: BuiltCatalog,
     resolvedSummary?: ModelSummary,
   ): ProviderConfigState {
-    const modelId = session.persisted.model ?? catalog.defaultModel;
-    const summary = resolvedSummary ?? findModelSummary(catalog, modelId);
+    const rawModelId = session.persisted.model ?? catalog.defaultModel;
+    const summary = resolvedSummary ?? findModelSummary(catalog, rawModelId);
 
-    const hasExactInCatalog = Boolean(modelId && catalog.models.some((m) => m.id === modelId));
+    const hasExactInCatalog = Boolean(rawModelId && catalog.models.some((m) => m.id === rawModelId));
+    const hasCanonicalInCatalog = Boolean(
+      !hasExactInCatalog && summary && catalog.models.some((m) => m.id === summary.entry.id),
+    );
+    const modelId = hasCanonicalInCatalog && summary ? summary.entry.id : rawModelId;
+
+    const thinkingOptions = thinkingOptionsForModel(modelId, summary?.supportsReasoning);
     const models =
-      modelId && !hasExactInCatalog
+      modelId && !hasExactInCatalog && !hasCanonicalInCatalog
         ? [
             {
               id: modelId,
               label: summary?.entry.name?.trim() || modelId,
               ...(summary?.contextWindow ? { contextWindowMaxTokens: summary.contextWindow } : {}),
-              ...(summary?.supportsReasoning !== false
+              ...(thinkingOptions.length > 0
                 ? {
-                    thinkingOptions: [...REASONING_THINKING_OPTIONS],
+                    thinkingOptions,
                     defaultThinkingOptionId: "default",
                   }
                 : {}),
@@ -294,10 +358,13 @@ function createConnection(
           ]
         : catalog.models;
 
-    const showThinking =
-      summary?.supportsReasoning !== false ||
-      Boolean(session.persisted.thinkingOption && session.persisted.thinkingOption !== "default");
-    const thinkingOptions = showThinking ? [...REASONING_THINKING_OPTIONS] : [];
+    const selectedThinking =
+      thinkingOptions.length > 0
+        ? thinkingOptions.some((o) => o.id === session.persisted.thinkingOption)
+          ? session.persisted.thinkingOption!
+          : "default"
+        : undefined;
+
     const controls = buildSessionControls(summary);
 
     const providerOptions: Record<string, string> = {
@@ -308,9 +375,7 @@ function createConnection(
     return {
       ...(modelId ? { model: modelId } : {}),
       mode: effectiveMode(session),
-      ...(thinkingOptions.length > 0
-        ? { thinkingOption: session.persisted.thinkingOption ?? "default" }
-        : {}),
+      ...(selectedThinking ? { thinkingOption: selectedThinking } : {}),
       models,
       modes: [...ANTSEED_MODES],
       thinkingOptions,
@@ -378,11 +443,11 @@ function createConnection(
     const permissionId = `perm_${randomUUID()}`;
     const title =
       toolName === "run_command"
-        ? `Run shell command`
+        ? "Run shell command"
         : toolName === "write_file"
-          ? `Write file`
+          ? "Write file"
           : toolName === "edit_file"
-            ? `Edit file`
+            ? "Edit file"
             : `Run ${toolName}`;
     const description =
       toolName === "run_command" && typeof args.command === "string"
@@ -489,8 +554,10 @@ function createConnection(
     try {
       const mergedEnv = { ...launchEnv, ...input.config.env };
       let catalog: BuiltCatalog;
+      const catalogController = new AbortController();
+      const catalogTimer = setTimeout(() => catalogController.abort(), OPEN_CATALOG_TIMEOUT_MS);
       try {
-        catalog = await loadCatalog(mergedEnv, false);
+        catalog = await loadCatalog(mergedEnv, false, catalogController.signal);
       } catch {
         catalog = cachedCatalog?.built ?? {
           models: input.config.model ? [{ id: input.config.model, label: input.config.model }] : [],
@@ -500,6 +567,8 @@ function createConnection(
           totalTextModels: 0,
           healthyTextModels: 0,
         };
+      } finally {
+        clearTimeout(catalogTimer);
       }
 
       const persistedId = extractPersistenceId(input.persistence);
@@ -542,6 +611,11 @@ function createConnection(
       persisted.cwd = input.config.cwd || persisted.cwd;
 
       const summary = await resolveSummaryWithFallback(catalog, mergedEnv, persisted.model);
+      if (summary?.supportsReasoning === false) {
+        persisted.thinkingOption = "default";
+      } else if (persisted.thinkingOption === "none" && isMandatoryReasoningModel(persisted.model)) {
+        persisted.thinkingOption = "default";
+      }
 
       if (input.config.persist) {
         await deps.store.save(persisted);
@@ -700,6 +774,7 @@ function createConnection(
         const peers = summary.healthyPeers.length > 0 ? summary.healthyPeers : summary.allPeers;
         const lines = peers.slice(0, 10).map((peer) => {
           const namePart = peer.displayName?.trim() || peer.peerId.slice(0, 10);
+          const providerPart = peer.provider?.trim() ? ` [${peer.provider.trim()}]` : "";
           const price =
             typeof peer.inputUsdPerMillion === "number" && typeof peer.outputUsdPerMillion === "number"
               ? `${formatUsdPerMillion(peer.inputUsdPerMillion)}/${formatUsdPerMillion(peer.outputUsdPerMillion)} per 1M`
@@ -707,7 +782,7 @@ function createConnection(
           const rep = peer.effectiveReputationScore ?? peer.reputationScore;
           const repStr = typeof rep === "number" ? ` · rep ${rep.toFixed(0)}` : "";
           const health = peer.health?.status ?? "unknown";
-          return `• ${namePart} (${peer.peerId.slice(0, 8)}): ${price}${repStr} [${health}]`;
+          return `• ${namePart}${providerPart} (${peer.peerId.slice(0, 8)}): ${price}${repStr} [${health}]`;
         });
         emit({
           type: "session.notice",
@@ -784,42 +859,47 @@ function createConnection(
     const controller = new AbortController();
     session.activeTurn = { turnId, controller };
 
-    const { displayText, messageContent } = await convertPromptContent(prompt.input.content);
-
-    emit({
-      type: "timeline.item",
-      sessionId: session.sessionId,
-      item: {
-        type: "user_message",
-        id: userMessageId,
-        text: displayText,
-        clientMessageId: prompt.clientMessageId,
-        revertToken: turnId,
-      },
-    });
-
-    emit({
-      type: "session.prompt_result",
-      sessionId: session.sessionId,
-      clientMessageId: prompt.clientMessageId,
-      result: { type: "turn", turnId },
-    });
-
-    emit({ type: "session.turn", sessionId: session.sessionId, turnId, state: "started" });
+    let turnStarted = false;
 
     try {
+      const { displayText, messageContent } = await convertPromptContent(prompt.input.content);
+
+      emit({
+        type: "timeline.item",
+        sessionId: session.sessionId,
+        item: {
+          type: "user_message",
+          id: userMessageId,
+          text: displayText,
+          clientMessageId: prompt.clientMessageId,
+          revertToken: turnId,
+        },
+      });
+
+      emit({
+        type: "session.prompt_result",
+        sessionId: session.sessionId,
+        clientMessageId: prompt.clientMessageId,
+        result: { type: "turn", turnId },
+      });
+
+      emit({ type: "session.turn", sessionId: session.sessionId, turnId, state: "started" });
+      turnStarted = true;
+
       const turnStartedAt = Date.now();
       const currentSettings = await deps.getSettings();
       const mergedEnv = { ...launchEnv, ...session.config.env };
       const conn = resolveConnectionConfig(currentSettings, mergedEnv);
 
       const mode = effectiveMode(session);
-      const catalog = cachedCatalog?.built;
+      const catalog = await loadCatalog(mergedEnv, false, controller.signal).catch(
+        () => cachedCatalog?.built,
+      );
       const summary = catalog
         ? await resolveSummaryWithFallback(catalog, mergedEnv, modelId, controller.signal)
         : undefined;
 
-      const tools = toolsForMode(mode);
+      const tools = summary?.supportsTools === false ? [] : toolsForMode(mode);
       const modeHint = modeSystemInstruction(mode, session.persisted.cwd);
       const messages = buildOpenAiMessages(
         session.config.systemPrompt,
@@ -827,22 +907,40 @@ function createConnection(
         modeHint,
         session.persisted.turns,
         messageContent,
+        summary?.supportsImage,
       );
 
-      const temperature = parseTemperature(session.persisted.temperature);
-      const reasoningEffort =
+      const baseTemperature = parseTemperature(session.persisted.temperature);
+      let baseReasoningEffort: string | undefined =
         session.persisted.thinkingOption && session.persisted.thinkingOption !== "default"
           ? session.persisted.thinkingOption
           : undefined;
+      if (summary?.supportsReasoning === false) {
+        baseReasoningEffort = undefined;
+      } else if (baseReasoningEffort === "none" && isMandatoryReasoningModel(modelId)) {
+        baseReasoningEffort = undefined;
+      }
+
       const tokenLimits = resolveEffectiveTokenLimits(
         summary,
         session.persisted.peer,
         currentSettings.maxOutputTokens,
       );
 
+      // Compatibility flags learned across steps within this turn.
+      const compat: TurnCompatState = {
+        maxTokensParam: "max_tokens",
+        includeStreamOptions: true,
+        disableTemperature: false,
+        disableTools: false,
+        reasoningEffort: baseReasoningEffort,
+      };
+
       let totalPromptTokens = 0;
       let totalCompletionTokens = 0;
       let totalCachedTokens = 0;
+      let lastStepPromptTokens = 0;
+      let lastStepCompletionTokens = 0;
       let hasUsage = false;
       let finalModel = modelId;
       let lastPeerId: string | undefined;
@@ -851,6 +949,10 @@ function createConnection(
       const reasoningSegments: string[] = [];
       let lastAssistantId = `assistant:${turnId}`;
       let lastReasoningId: string | undefined;
+      let stoppedAtMaxSteps = false;
+
+      const userPinnedPeer = session.persisted.peer;
+      const hasExplicitUserPin = Boolean(userPinnedPeer && userPinnedPeer !== "auto");
 
       for (let step = 0; step < MAX_TOOL_STEPS_PER_TURN; step += 1) {
         if (controller.signal.aborted) break;
@@ -860,17 +962,21 @@ function createConnection(
         let lastReasoning = "";
         let lastContent = "";
 
-        const result = await streamChatCompletion(
+        const stickyPeer = !hasExplicitUserPin && step > 0 ? lastPeerId : undefined;
+        const stepPinPeer = hasExplicitUserPin ? userPinnedPeer : (stickyPeer ?? "auto");
+
+        const result = await streamWithCompatRetries(
           conn,
           {
             model: modelId,
             messages,
-            ...(tools.length > 0 ? { tools } : {}),
-            reasoningEffort,
-            temperature,
-            ...(tokenLimits.maxTokens ? { maxTokens: tokenLimits.maxTokens } : {}),
-            pinPeerId: session.persisted.peer,
+            tools,
+            temperature: baseTemperature,
+            maxTokens: tokenLimits.maxTokens,
+            pinPeerId: stepPinPeer,
+            isStickyAutoPin: Boolean(stickyPeer),
           },
+          compat,
           {
             onDelta({ content, reasoning }) {
               if (reasoning && reasoning !== lastReasoning) {
@@ -902,9 +1008,13 @@ function createConnection(
 
         if (result.usage) {
           hasUsage = true;
-          totalPromptTokens += result.usage.promptTokens ?? 0;
-          totalCompletionTokens += result.usage.completionTokens ?? 0;
+          const stepPrompt = result.usage.promptTokens ?? 0;
+          const stepCompletion = result.usage.completionTokens ?? 0;
+          totalPromptTokens += stepPrompt;
+          totalCompletionTokens += stepCompletion;
           totalCachedTokens += result.usage.cachedInputTokens ?? 0;
+          lastStepPromptTokens = stepPrompt;
+          lastStepCompletionTokens = stepCompletion;
         }
 
         if (result.reasoning) {
@@ -941,11 +1051,21 @@ function createConnection(
           break;
         }
 
-        // Push assistant message containing tool_calls and execute each tool call.
+        // Preserve encrypted reasoning_details for OpenAI/Anthropic/Gemini sellers without echoing
+        // sentinel text, and preserve plaintext reasoning_content for DeepSeek/Kimi/Qwen sellers.
+        const hasEncryptedDetail = result.reasoningDetails.some(
+          (detail) => typeof detail.type === "string" && detail.type.includes("encrypted"),
+        );
         messages.push({
           role: "assistant",
           content: result.content || null,
           tool_calls: result.toolCalls,
+          ...(result.reasoningDetails.length > 0
+            ? { reasoning_details: result.reasoningDetails }
+            : {}),
+          ...(!hasEncryptedDetail && result.reasoning
+            ? { reasoning_content: result.reasoning }
+            : {}),
         });
 
         let interruptedByDeny = false;
@@ -953,9 +1073,34 @@ function createConnection(
         for (const call of result.toolCalls) {
           if (controller.signal.aborted) break;
           const toolName = call.function.name;
-          const args = parseToolArguments(call.function.arguments);
-          const itemId = `tool:${turnId}:${call.id}`;
-          const runningDetail = buildRunningToolDetail(toolName, args, session.persisted.cwd);
+          const parsedArgs = parseToolArgumentsStrict(call.function.arguments);
+          const itemId = `tool:${turnId}:${step}:${call.id}`;
+
+          if (!parsedArgs.ok) {
+            const invalidDetail = buildRunningToolDetail(toolName, {}, session.persisted.cwd);
+            emit({
+              type: "timeline.item",
+              sessionId: session.sessionId,
+              item: {
+                type: "tool_call",
+                id: itemId,
+                callId: call.id,
+                name: toolName,
+                detail: invalidDetail,
+                status: "failed",
+                error: { message: parsedArgs.error },
+              },
+            });
+            messages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: `Error: ${parsedArgs.error}`,
+            });
+            continue;
+          }
+
+          let args = parsedArgs.args;
+          let runningDetail = buildRunningToolDetail(toolName, args, session.persisted.cwd);
 
           emit({
             type: "timeline.item",
@@ -1034,6 +1179,14 @@ function createConnection(
               }
               continue;
             }
+            if (
+              response.updatedInput &&
+              typeof response.updatedInput === "object" &&
+              !Array.isArray(response.updatedInput)
+            ) {
+              args = response.updatedInput as Record<string, unknown>;
+              runningDetail = buildRunningToolDetail(toolName, args, session.persisted.cwd);
+            }
           }
 
           const execResult = await executeWorkspaceTool(
@@ -1096,6 +1249,10 @@ function createConnection(
           controller.abort();
           break;
         }
+
+        if (step === MAX_TOOL_STEPS_PER_TURN - 1 && !controller.signal.aborted) {
+          stoppedAtMaxSteps = true;
+        }
       }
 
       if (controller.signal.aborted) {
@@ -1106,6 +1263,18 @@ function createConnection(
           state: "canceled",
         });
         return;
+      }
+
+      if (stoppedAtMaxSteps) {
+        const noticeText = `Stopped after reaching the maximum of ${MAX_TOOL_STEPS_PER_TURN} tool steps in a single turn. Send another message to continue.`;
+        const noticeId = `assistant:${turnId}:max_steps`;
+        lastAssistantId = noticeId;
+        assistantSegments.push(noticeText);
+        emit({
+          type: "timeline.item",
+          sessionId: session.sessionId,
+          item: { type: "assistant_message", id: noticeId, text: noticeText },
+        });
       }
 
       const combinedUsage = hasUsage
@@ -1127,6 +1296,7 @@ function createConnection(
             combinedUsage?.cachedInputTokens,
           );
 
+      const contextUsed = lastStepPromptTokens + lastStepCompletionTokens;
       const usage: ProviderUsage | undefined = combinedUsage
         ? {
             inputTokens: combinedUsage.promptTokens,
@@ -1134,7 +1304,7 @@ function createConnection(
             outputTokens: combinedUsage.completionTokens,
             ...(estimatedCost !== undefined ? { totalCostUsd: estimatedCost } : {}),
             ...(tokenLimits.contextWindow ? { contextWindowMaxTokens: tokenLimits.contextWindow } : {}),
-            contextWindowUsedTokens: combinedUsage.totalTokens,
+            contextWindowUsedTokens: contextUsed > 0 ? contextUsed : combinedUsage.totalTokens,
           }
         : undefined;
 
@@ -1194,7 +1364,15 @@ function createConnection(
       });
       emitSessionMetrics(session);
     } catch (error) {
-      if (controller.signal.aborted) {
+      if (!turnStarted) {
+        const message = error instanceof Error ? error.message : String(error);
+        emit({
+          type: "session.prompt_result",
+          sessionId: session.sessionId,
+          clientMessageId: prompt.clientMessageId,
+          result: { type: "failed", error: { message } },
+        });
+      } else if (controller.signal.aborted) {
         emit({
           type: "session.turn",
           sessionId: session.sessionId,
@@ -1226,6 +1404,35 @@ function createConnection(
 
     try {
       const next = validateConfigChanges(session.persisted, input.changes);
+
+      const mergedEnv = { ...launchEnv, ...session.config.env };
+      let catalog: BuiltCatalog;
+      try {
+        catalog = await loadCatalog(mergedEnv, false);
+      } catch {
+        catalog = cachedCatalog?.built ?? {
+          models: next.model ? [{ id: next.model, label: next.model }] : [],
+          defaultModel: next.model,
+          summaries: new Map(),
+          aliasIndex: new Map(),
+          totalTextModels: 0,
+          healthyTextModels: 0,
+        };
+      }
+
+      const summary = await resolveSummaryWithFallback(catalog, mergedEnv, next.model);
+
+      if (summary?.supportsReasoning === false) {
+        next.thinkingOption = "default";
+      } else if (next.thinkingOption === "none" && isMandatoryReasoningModel(next.model)) {
+        if (input.changes.thinkingOption === "none") {
+          throw new Error(
+            `Model ${next.model} requires reasoning and does not support thinkingOption "none".`,
+          );
+        }
+        next.thinkingOption = "default";
+      }
+
       session.persisted.model = next.model;
       session.persisted.mode = next.mode;
       session.persisted.thinkingOption = next.thinkingOption;
@@ -1236,25 +1443,6 @@ function createConnection(
       if (session.config.persist) {
         await deps.store.save(session.persisted);
       }
-
-      const mergedEnv = { ...launchEnv, ...session.config.env };
-      let catalog: BuiltCatalog;
-      try {
-        catalog = await loadCatalog(mergedEnv, false);
-      } catch {
-        catalog = cachedCatalog?.built ?? {
-          models: session.persisted.model
-            ? [{ id: session.persisted.model, label: session.persisted.model }]
-            : [],
-          defaultModel: session.persisted.model,
-          summaries: new Map(),
-          aliasIndex: new Map(),
-          totalTextModels: 0,
-          healthyTextModels: 0,
-        };
-      }
-
-      const summary = await resolveSummaryWithFallback(catalog, mergedEnv, session.persisted.model);
 
       emit({
         type: "session.config",
@@ -1276,6 +1464,15 @@ function createConnection(
   ): Promise<void> {
     const session = sessions.get(input.sessionId);
     if (!session) return;
+
+    if (session.activeTurn) {
+      emit({
+        type: "request.failed",
+        requestId: input.requestId,
+        error: { message: "Cannot revert while a turn is in progress. Interrupt it first." },
+      });
+      return;
+    }
 
     if (input.scope !== "conversation") {
       emit({
@@ -1305,12 +1502,21 @@ function createConnection(
       return;
     }
 
-    session.persisted.turns = session.persisted.turns.slice(0, index);
-    session.persisted.updatedAt = new Date().toISOString();
-    if (session.config.persist) {
-      await deps.store.save(session.persisted);
+    try {
+      session.persisted.turns = session.persisted.turns.slice(0, index);
+      session.persisted.updatedAt = new Date().toISOString();
+      if (session.config.persist) {
+        await deps.store.save(session.persisted);
+      }
+      emitSessionMetrics(session);
+      emit({ type: "request.completed", requestId: input.requestId });
+    } catch (error) {
+      emit({
+        type: "request.failed",
+        requestId: input.requestId,
+        error: { message: error instanceof Error ? error.message : String(error) },
+      });
     }
-    emit({ type: "request.completed", requestId: input.requestId });
   }
 
   function dispatch(input: ProviderInput): void {
@@ -1363,16 +1569,32 @@ function createConnection(
       case "session.archive": {
         const id = extractPersistenceId(input.persistence);
         void (async () => {
-          if (id) await deps.store.setArchived(id, true);
-          emit({ type: "request.completed", requestId: input.requestId });
+          try {
+            if (id) await deps.store.setArchived(id, true);
+            emit({ type: "request.completed", requestId: input.requestId });
+          } catch (error) {
+            emit({
+              type: "request.failed",
+              requestId: input.requestId,
+              error: { message: error instanceof Error ? error.message : String(error) },
+            });
+          }
         })();
         return;
       }
       case "session.unarchive": {
         const id = extractPersistenceId(input.persistence);
         void (async () => {
-          if (id) await deps.store.setArchived(id, false);
-          emit({ type: "request.completed", requestId: input.requestId });
+          try {
+            if (id) await deps.store.setArchived(id, false);
+            emit({ type: "request.completed", requestId: input.requestId });
+          } catch (error) {
+            emit({
+              type: "request.failed",
+              requestId: input.requestId,
+              error: { message: error instanceof Error ? error.message : String(error) },
+            });
+          }
         })();
         return;
       }
@@ -1409,6 +1631,9 @@ function createConnection(
     async close() {
       if (closed) return;
       closed = true;
+      if (unsubscribeSettings) {
+        await unsubscribeSettings();
+      }
       for (const controller of pendingRequests.values()) {
         controller.abort();
       }
@@ -1421,6 +1646,174 @@ function createConnection(
       listeners.clear();
     },
   };
+}
+
+interface TurnCompatState {
+  maxTokensParam: "max_tokens" | "max_completion_tokens";
+  includeStreamOptions: boolean;
+  disableTemperature: boolean;
+  disableTools: boolean;
+  reasoningEffort: string | undefined;
+}
+
+function stripReasoningReplayFromMessages(messages: ChatMessage[]): boolean {
+  let stripped = false;
+  for (const msg of messages) {
+    if (msg.role === "assistant") {
+      if (msg.reasoning_details) {
+        delete msg.reasoning_details;
+        stripped = true;
+      }
+      if (msg.tool_calls) {
+        for (const call of msg.tool_calls) {
+          if (call.extra_content) {
+            delete call.extra_content;
+            stripped = true;
+          }
+        }
+      }
+    }
+  }
+  return stripped;
+}
+
+function downgradeReasoningEffort(current: string | undefined, lowerMessage: string): string | undefined {
+  if (!current) return undefined;
+  if (lowerMessage.includes("mandatory") || current === "none") return undefined;
+  if (current === "max" || current === "xhigh") return "high";
+  if (current === "minimal") return "low";
+  return undefined;
+}
+
+async function streamWithCompatRetries(
+  conn: AntseedConnectionConfig,
+  params: {
+    model: string;
+    messages: ChatMessage[];
+    tools: ChatCompletionRequest["tools"];
+    temperature?: number;
+    maxTokens?: number;
+    pinPeerId?: string;
+    isStickyAutoPin: boolean;
+  },
+  compat: TurnCompatState,
+  callbacks: ChatStreamCallbacks,
+  signal: AbortSignal,
+): Promise<ChatCompletionResult> {
+  let pinPeerId = params.pinPeerId;
+  let isStickyAutoPin = params.isStickyAutoPin;
+  let strippedReasoningOnce = false;
+
+  for (let attempt = 0; attempt <= MAX_COMPAT_RETRIES; attempt += 1) {
+    const request: ChatCompletionRequest = {
+      model: params.model,
+      messages: params.messages,
+      ...(!compat.disableTools && params.tools && params.tools.length > 0 ? { tools: params.tools } : {}),
+      ...(compat.reasoningEffort ? { reasoningEffort: compat.reasoningEffort } : {}),
+      ...(!compat.disableTemperature && params.temperature !== undefined
+        ? { temperature: params.temperature }
+        : {}),
+      ...(params.maxTokens ? { maxTokens: params.maxTokens } : {}),
+      maxTokensParam: compat.maxTokensParam,
+      includeStreamOptions: compat.includeStreamOptions,
+      pinPeerId,
+    };
+
+    try {
+      return await streamChatCompletion(conn, request, callbacks, signal);
+    } catch (error) {
+      if (signal.aborted || attempt >= MAX_COMPAT_RETRIES) {
+        throw error;
+      }
+      if (!(error instanceof AntseedHttpError)) {
+        if (isStickyAutoPin) {
+          pinPeerId = "auto";
+          isStickyAutoPin = false;
+          continue;
+        }
+        throw error;
+      }
+
+      const lower = `${error.errorCode ?? ""} ${error.errorType ?? ""} ${error.message} ${error.bodyText ?? ""}`.toLowerCase();
+
+      if (error.status === 400) {
+        const isEncryptedError =
+          lower.includes("invalid_encrypted_content") ||
+          (lower.includes("encrypted content") && lower.includes("could not be verified")) ||
+          lower.includes("thought_signature") ||
+          lower.includes("invalid signature in thinking block");
+
+        if (isEncryptedError && !strippedReasoningOnce) {
+          strippedReasoningOnce = true;
+          if (stripReasoningReplayFromMessages(params.messages)) {
+            continue;
+          }
+        }
+
+        if (
+          compat.maxTokensParam === "max_tokens" &&
+          lower.includes("max_completion_tokens") &&
+          params.maxTokens
+        ) {
+          compat.maxTokensParam = "max_completion_tokens";
+          continue;
+        }
+
+        if (
+          !compat.disableTemperature &&
+          params.temperature !== undefined &&
+          lower.includes("temperature") &&
+          (lower.includes("unsupported") || lower.includes("not supported") || lower.includes("only the default"))
+        ) {
+          compat.disableTemperature = true;
+          continue;
+        }
+
+        if (
+          compat.reasoningEffort &&
+          (lower.includes("reasoning_effort") ||
+            lower.includes("reasoning effort") ||
+            (lower.includes("reasoning") && lower.includes("mandatory")))
+        ) {
+          const nextEffort = downgradeReasoningEffort(compat.reasoningEffort, lower);
+          if (nextEffort !== compat.reasoningEffort) {
+            compat.reasoningEffort = nextEffort;
+            continue;
+          }
+        }
+
+        if (compat.includeStreamOptions && lower.includes("stream_options")) {
+          compat.includeStreamOptions = false;
+          continue;
+        }
+
+        if (
+          !compat.disableTools &&
+          params.tools &&
+          params.tools.length > 0 &&
+          (lower.includes("tools are not supported") ||
+            lower.includes("does not support tools") ||
+            lower.includes("tool_choice") ||
+            lower.includes("function calling is not supported"))
+        ) {
+          compat.disableTools = true;
+          continue;
+        }
+      }
+
+      // If an auto-pinned sticky peer failed mid-turn (e.g. peer offline or rejected), fall back to auto routing.
+      if (isStickyAutoPin && (error.status >= 500 || error.status === 404 || lower.includes("pinned peer"))) {
+        pinPeerId = "auto";
+        isStickyAutoPin = false;
+        stripReasoningReplayFromMessages(params.messages);
+        continue;
+      }
+
+      throw error;
+    }
+  }
+
+  throw new Error("Antseed request exceeded compatibility retry budget");
 }
 
 function validateAdmission(
@@ -1473,7 +1866,12 @@ function validateConfigChanges(
 ): Pick<PersistedSession, "model" | "mode" | "thinkingOption" | "peer" | "temperature"> {
   let model = current.model;
   if (changes.model !== undefined) {
-    model = changes.model === null ? undefined : changes.model;
+    if (changes.model === null) {
+      model = undefined;
+    } else {
+      const trimmed = changes.model.trim();
+      model = trimmed.length > 0 ? trimmed : undefined;
+    }
   }
 
   let mode = current.mode && isAntseedModeId(current.mode) ? current.mode : DEFAULT_MODE;
@@ -1501,7 +1899,7 @@ function validateConfigChanges(
   let peer = current.peer ?? "auto";
   let temperature = current.temperature ?? "default";
 
-  if (changes.model && changes.model !== current.model && changes.providerOptions?.peer === undefined) {
+  if (model && model !== current.model && changes.providerOptions?.peer === undefined) {
     peer = "auto";
   }
 
@@ -1601,6 +1999,13 @@ async function convertPromptContent(
       case "uploaded_file": {
         if (part.mimeType.startsWith("image/")) {
           try {
+            const info = await stat(part.path);
+            if (info.size > MAX_UPLOADED_IMAGE_BYTES) {
+              const note = `[Image omitted: ${part.fileName} exceeds 10MB limit (${info.size} bytes)]`;
+              displayParts.push(note);
+              chatParts.push({ type: "text", text: note });
+              break;
+            }
             const bytes = await readFile(part.path);
             hasImage = true;
             chatParts.push({
@@ -1651,12 +2056,28 @@ async function convertPromptContent(
   return { displayText, messageContent: chatParts };
 }
 
+function adaptUserContentForModel(
+  content: string | ChatContentPart[],
+  supportsImage: boolean | undefined,
+): string | ChatContentPart[] {
+  if (supportsImage !== false || typeof content === "string") {
+    return content;
+  }
+  const textParts = content.map((part) =>
+    part.type === "image_url"
+      ? "[Image omitted: selected model does not support image input]"
+      : part.text,
+  );
+  return textParts.join("\n\n");
+}
+
 function buildOpenAiMessages(
   sessionSystemPrompt: string | undefined,
   defaultSystemPrompt: string,
   modeInstruction: string | undefined,
   history: readonly PersistedTurn[],
   currentUserContent: string | ChatContentPart[],
+  supportsImage?: boolean,
 ): ChatMessage[] {
   const messages: ChatMessage[] = [];
   const systemParts = [
@@ -1668,12 +2089,18 @@ function buildOpenAiMessages(
     messages.push({ role: "system", content: systemParts.join("\n\n") });
   }
   for (const turn of history) {
-    messages.push({ role: "user", content: turn.userContent });
+    messages.push({
+      role: "user",
+      content: adaptUserContentForModel(turn.userContent, supportsImage),
+    });
     if (turn.assistantText) {
       messages.push({ role: "assistant", content: turn.assistantText });
     }
   }
-  messages.push({ role: "user", content: currentUserContent });
+  messages.push({
+    role: "user",
+    content: adaptUserContentForModel(currentUserContent, supportsImage),
+  });
   return messages;
 }
 

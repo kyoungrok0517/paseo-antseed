@@ -5,8 +5,10 @@ import {
   buildCatalog,
   buildSessionControls,
   estimateTurnCostUsd,
+  findModelSummary,
   lowerMedian,
   resolveEffectiveTokenLimits,
+  thinkingOptionsForModel,
 } from "../catalog";
 
 const SAMPLE_MODELS: AntseedModelEntry[] = [
@@ -177,5 +179,85 @@ describe("buildCatalog", () => {
       contextWindow: 128000,
       maxTokens: 16384,
     });
+  });
+
+  it("handles mandatory-reasoning gemini-4, non-reasoning models, mixed peer types, and vendor prefixes", () => {
+    const built = buildCatalog(
+      [
+        {
+          id: "google/gemini-4-neon",
+          name: "Gemini 4 Neon",
+          type: "chat",
+          supported_protocols: ["openai-chat-completions"],
+          peers: [
+            {
+              peerId: "peer-venice",
+              displayName: "Venice",
+              provider: "venice",
+              inputUsdPerMillion: 0.5,
+              outputUsdPerMillion: 3.0,
+              health: { status: "healthy" },
+              capabilities: { reasoning: true, toolUse: true, inputs: ["text", "image"] },
+            },
+            {
+              peerId: "peer-video-wrong",
+              displayName: "Wrong Protocol",
+              type: "video",
+              protocol: "fal-video",
+              inputUsdPerMillion: 0.01,
+              outputUsdPerMillion: 0.01,
+              health: { status: "healthy" },
+            },
+          ],
+        },
+        {
+          id: "gemma-4-26b-a4b-it",
+          name: "Gemma 4",
+          type: "llm",
+          supported_protocols: ["openai-chat-completions"],
+          peers: [
+            {
+              peerId: "peer-gemma",
+              inputUsdPerMillion: 0.1,
+              outputUsdPerMillion: 0.2,
+              health: { status: "healthy" },
+              capabilities: { reasoning: false, toolUse: false, inputs: ["text"] },
+            },
+          ],
+        },
+        {
+          id: "decision-router",
+          type: "decision",
+          peers: [{ peerId: "peer-dec", health: { status: "healthy" } }],
+        },
+      ],
+      DEFAULT_ANTSEED_SETTINGS,
+    );
+
+    expect(built.models.map((m) => m.id)).toEqual(["gemma-4-26b-a4b-it", "google/gemini-4-neon"]);
+
+    // Gemini 4 omits "none" because reasoning is mandatory
+    const gemini = built.models.find((m) => m.id === "google/gemini-4-neon")!;
+    expect(gemini.thinkingOptions?.map((o) => o.id)).not.toContain("none");
+    expect(gemini.thinkingOptions?.map((o) => o.id)).toContain("minimal");
+    expect(gemini.thinkingOptions?.map((o) => o.id)).toContain("max");
+
+    // Non-chat peer filtered out; pricing paired from the chat peer only
+    const geminiSummary = findModelSummary(built, "gemini-4-neon");
+    expect(geminiSummary?.healthyPeers.map((p) => p.peerId)).toEqual(["peer-venice"]);
+    expect(geminiSummary?.lowestInputUsdPerMillion).toBe(0.5);
+    expect(geminiSummary?.lowestOutputUsdPerMillion).toBe(3.0);
+
+    const peerControl = buildSessionControls(geminiSummary).find((c) => c.key === "peer");
+    expect(peerControl?.type).toBe("select");
+    if (peerControl?.type === "select") {
+      expect(peerControl.choices[1]?.description).toContain("venice");
+    }
+
+    // Non-reasoning model has no thinking options and supportsTools === false
+    const gemma = built.models.find((m) => m.id === "gemma-4-26b-a4b-it")!;
+    expect(gemma.thinkingOptions).toBeUndefined();
+    expect(thinkingOptionsForModel("gemma-4-26b-a4b-it", false)).toEqual([]);
+    expect(built.summaries.get("gemma-4-26b-a4b-it")?.supportsTools).toBe(false);
   });
 });

@@ -1,5 +1,6 @@
 import type { ProviderMetric, ProviderUsage } from "@getpaseo/plugin/server/provider";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { ChatContentPart } from "./antseed-client";
@@ -47,6 +48,7 @@ function sanitizeSessionId(id: string): string {
 
 export class SessionStore {
   private readonly dir: string;
+  private readonly writeQueues = new Map<string, Promise<void>>();
 
   constructor(dir = defaultSessionStoreDir()) {
     this.dir = dir;
@@ -57,11 +59,32 @@ export class SessionStore {
   }
 
   async save(session: PersistedSession): Promise<void> {
-    await mkdir(this.dir, { recursive: true });
-    const target = this.filePath(session.id);
-    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    await writeFile(tmp, JSON.stringify(session, null, 2), { encoding: "utf8", mode: 0o600 });
-    await rename(tmp, target);
+    const key = sanitizeSessionId(session.id);
+    const snapshot = JSON.stringify(session, null, 2);
+    const prev = this.writeQueues.get(key) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        await mkdir(this.dir, { recursive: true, mode: 0o700 });
+        const target = this.filePath(session.id);
+        const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+        try {
+          await writeFile(tmp, snapshot, { encoding: "utf8", mode: 0o600 });
+          await rename(tmp, target);
+        } catch (error) {
+          await unlink(tmp).catch(() => {});
+          throw error;
+        }
+      });
+
+    this.writeQueues.set(key, next);
+    try {
+      await next;
+    } finally {
+      if (this.writeQueues.get(key) === next) {
+        this.writeQueues.delete(key);
+      }
+    }
   }
 
   async load(id: string): Promise<PersistedSession | null> {
@@ -111,7 +134,8 @@ export class SessionStore {
         const titleHit = (session.title ?? "").toLowerCase().includes(q);
         const turnHit = session.turns.some(
           (t) =>
-            t.userText.toLowerCase().includes(q) || t.assistantText.toLowerCase().includes(q),
+            (typeof t?.userText === "string" && t.userText.toLowerCase().includes(q)) ||
+            (typeof t?.assistantText === "string" && t.assistantText.toLowerCase().includes(q)),
         );
         if (!titleHit && !turnHit) continue;
       }

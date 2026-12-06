@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { parseOpenAiChunkPayload, SseStreamParser } from "../stream-parser";
+import {
+  EncryptedReasoningFilter,
+  parseOpenAiChunkPayload,
+  SseStreamParser,
+  stripEncryptedReasoningSentinel,
+} from "../stream-parser";
 
-describe("SseStreamParser", () => {
+describe("SseStreamParser & EncryptedReasoningFilter", () => {
   it("parses split SSE chunks with reasoning, content, and usage", () => {
     const parser = new SseStreamParser();
 
@@ -23,10 +28,7 @@ describe("SseStreamParser", () => {
       "",
     ].join("\r\n");
 
-    const u1 = parser.push(chunk1);
-    const u2 = parser.push(chunk2);
-    const u3 = parser.finish();
-    const all = [...u1, ...u2, ...u3];
+    const all = [...parser.push(chunk1), ...parser.push(chunk2), ...parser.finish()];
 
     expect(all.find((u) => u.model)?.model).toBe("claude-opus-5.5");
     expect(all.map((u) => u.reasoningDelta ?? "").join("")).toBe("Step 1");
@@ -41,10 +43,102 @@ describe("SseStreamParser", () => {
     expect(all.some((u) => u.done)).toBe(true);
   });
 
-  it("extracts inline stream error payloads", () => {
+  it("extracts inline object and string error payloads and SSE event: error", () => {
+    expect(
+      parseOpenAiChunkPayload(JSON.stringify({ error: { message: "Peer disconnected mid-stream" } }))
+        .errorMessage,
+    ).toBe("Peer disconnected mid-stream");
+
+    expect(
+      parseOpenAiChunkPayload(JSON.stringify({ error: "Upstream rate limit" })).errorMessage,
+    ).toBe("Upstream rate limit");
+
+    const parser = new SseStreamParser();
+    const updates = [
+      ...parser.push("event: error\ndata: Peer crashed unexpectedly\n\n"),
+      ...parser.finish(),
+    ];
+    expect(updates[0]?.errorMessage).toBe("Peer crashed unexpectedly");
+  });
+
+  it("does not short-circuit empty string reasoning_content over reasoning field", () => {
     const update = parseOpenAiChunkPayload(
-      JSON.stringify({ error: { message: "Peer disconnected mid-stream" } }),
+      JSON.stringify({
+        choices: [{ delta: { reasoning_content: "", reasoning: "Actual reasoning" } }],
+      }),
     );
-    expect(update.errorMessage).toBe("Peer disconnected mid-stream");
+    expect(update.reasoningDelta).toBe("Actual reasoning");
+  });
+
+  it("parses reasoning_details, Gemini thought_signature, and cached token fallbacks", () => {
+    const update = parseOpenAiChunkPayload(
+      JSON.stringify({
+        choices: [
+          {
+            delta: {
+              reasoning_details: [
+                {
+                  type: "reasoning.encrypted",
+                  format: "openai-responses-v1",
+                  id: "rs_123",
+                  data: "gAAAA_blob",
+                  index: 0,
+                },
+              ],
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_g1",
+                  type: "function",
+                  function: { name: "read_file", arguments: '{"path":"a.ts"}' },
+                  thought_signature: "sig_gemini_xyz",
+                },
+              ],
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 200,
+          completion_tokens: 30,
+          cache_read_input_tokens: 150,
+        },
+      }),
+    );
+
+    expect(update.reasoningDetails).toHaveLength(1);
+    expect(update.reasoningDetails?.[0]?.data).toBe("gAAAA_blob");
+    expect(update.toolCallDeltas?.[0]?.hasExplicitIndex).toBe(true);
+    expect(update.toolCallDeltas?.[0]?.extraContent).toEqual({
+      google: { thought_signature: "sig_gemini_xyz" },
+    });
+    expect(update.usage?.cachedInputTokens).toBe(150);
+  });
+
+  it("strips __ENCRYPTED_REASONING__ sentinels even when split across SSE chunks", () => {
+    expect(stripEncryptedReasoningSentinel("__ENCRYPTED_REASONING__id=rs_1\ngAAA==")).toBe("");
+    expect(
+      stripEncryptedReasoningSentinel(
+        "**Planning**\n\nChecking files.\n\n__ENCRYPTED_REASONING__id=rs_1\ngAAA==",
+      ),
+    ).toBe("**Planning**\n\nChecking files.");
+
+    // Split right in the middle of the sentinel prefix
+    const filter = new EncryptedReasoningFilter();
+    const parts = [
+      filter.push("**Summary**\n\nStep 1\n\n__ENCRYPT"),
+      filter.push("ED_REASONING__id=rs_abc\ngAAAA"),
+      filter.push("BBBCCC=="),
+      filter.finish(),
+    ];
+    expect(parts.join("").trimEnd()).toBe("**Summary**\n\nStep 1");
+
+    // Partial false-positive prefix flushes normally
+    const plainFilter = new EncryptedReasoningFilter();
+    const plain = [
+      plainFilter.push("Use __EN"),
+      plainFilter.push("V__ variable here"),
+      plainFilter.finish(),
+    ];
+    expect(plain.join("")).toBe("Use __ENV__ variable here");
   });
 });
