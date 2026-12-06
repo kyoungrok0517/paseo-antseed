@@ -205,8 +205,8 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       setDraft(next);
       setDirty(false);
       toast.show("Antseed settings saved", { variant: "success" });
-    } else if (settings.saveError) {
-      toast.error(settings.saveError);
+    } else {
+      toast.error(settings.saveError ?? "Failed to save Antseed settings");
     }
   };
 
@@ -264,8 +264,28 @@ export function AntseedSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             </View>
           </SettingsRow>
           <SettingsAction
+            label="Save connection"
+            hint={
+              settings.saveError
+                ? settings.saveError
+                : dirty
+                  ? "Unsaved changes — click Save to apply to Paseo"
+                  : "Saved on this host"
+            }
+            error={settings.saveError}
+            actionLabel={settings.saving ? "Saving..." : "Save"}
+            disabled={settings.saving || !dirty}
+            onPress={() => {
+              void handleSave();
+            }}
+          />
+          <SettingsAction
             label="Test connection"
-            hint="Queries /v1/models and detects Gateway vs Direct Buyer"
+            hint={
+              dirty
+                ? "Tests the current form values (click Save to persist)"
+                : "Queries /v1/models and detects Gateway vs Direct Buyer"
+            }
             actionLabel={probe.isPending ? "Testing..." : "Test"}
             disabled={probe.isPending}
             onPress={() => {
